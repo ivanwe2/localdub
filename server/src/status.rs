@@ -3,6 +3,7 @@
 //! only while someone watches (GET /api/status/events), so an idle server asks nothing.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -164,13 +165,52 @@ pub async fn ask(client: &reqwest::Client, server: &ModelServer) -> Status {
     status
 }
 
+/// The model server to ask now: `start` with the address the Models screen saved in
+/// `<home>/settings.json` (`servers.main.url`, else `llm_url`), else `start`'s own. A missing,
+/// unreadable or broken file, or a url that isn't a non-empty string, gives `start`.
+pub fn current(start: &ModelServer, home: &Path) -> ModelServer {
+    let mut server = start.clone();
+    let Ok(text) = std::fs::read_to_string(home.join("settings.json")) else {
+        return server;
+    };
+    let Ok(settings) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return server;
+    };
+    let main = settings
+        .get("servers")
+        .and_then(|s| s.get("main"))
+        .and_then(|m| m.get("url"));
+    let url = match main {
+        Some(url) => url,
+        None => match settings.get("llm_url") {
+            Some(url) => url,
+            None => return server,
+        },
+    };
+    // Without its last slash, as the engine reads it: the paths asked for start with one.
+    if let Some(url) = url
+        .as_str()
+        .map(|u| u.trim_end_matches('/'))
+        .filter(|u| !u.is_empty())
+    {
+        server.url = url.to_string();
+    }
+    server
+}
+
 /// Asks every `every` for as long as the server runs, but only while someone is subscribed to
-/// `status` (the page's live stream), and publishes each answer there.
-pub async fn keep_asking(server: ModelServer, status: Arc<watch::Sender<Status>>, every: Duration) {
+/// `status` (the page's live stream), and publishes each answer there. The address is read from
+/// `<home>/settings.json` before each question, so a change on the Models screen is followed.
+pub async fn keep_asking(
+    server: ModelServer,
+    home: PathBuf,
+    status: Arc<watch::Sender<Status>>,
+    every: Duration,
+) {
     let client = reqwest::Client::new();
     loop {
         if status.receiver_count() > 0 {
-            let fresh = ask(&client, &server).await;
+            let fresh = ask(&client, &current(&server, &home)).await;
             status.send_replace(fresh);
         }
         tokio::time::sleep(every).await;
@@ -243,6 +283,11 @@ llamaswap_gpu_power_draw_watts{id="1",name="NVIDIA GeForce RTX 5060 Ti",uuid="GP
 
     /// A stand-in for llama-swap on a free port that wants this API key.
     async fn fake_llama_swap() -> String {
+        fake_llama_swap_running(RUNNING).await
+    }
+
+    /// A stand-in for llama-swap that reports `running` as its /running answer.
+    async fn fake_llama_swap_running(running: &'static str) -> String {
         let authorized = |headers: &HeaderMap| {
             headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer k")
         };
@@ -251,7 +296,7 @@ llamaswap_gpu_power_draw_watts{id="1",name="NVIDIA GeForce RTX 5060 Ti",uuid="GP
                 "/running",
                 get(move |h: HeaderMap| async move {
                     if authorized(&h) {
-                        Ok(RUNNING)
+                        Ok(running)
                     } else {
                         Err(StatusCode::UNAUTHORIZED)
                     }
@@ -321,5 +366,101 @@ llamaswap_gpu_power_draw_watts{id="1",name="NVIDIA GeForce RTX 5060 Ti",uuid="GP
             wrong.error
         );
         assert!(nobody.error.is_some() && nobody.models.is_empty() && nobody.gpus.is_empty());
+    }
+
+    fn start_server() -> ModelServer {
+        ModelServer {
+            url: "http://start:9876".into(),
+            key: Some("k".into()),
+        }
+    }
+
+    #[test]
+    fn the_saved_main_server_wins_over_llm_url_and_the_start_one() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("settings.json"),
+            r#"{"llm_url": "http://old:9876", "servers": {"main": {"url": "http://new:9876/"}}}"#,
+        )
+        .unwrap();
+
+        let server = current(&start_server(), home.path());
+
+        assert_eq!(server.url, "http://new:9876");
+        assert_eq!(server.key.as_deref(), Some("k"), "the key stays");
+    }
+
+    #[test]
+    fn llm_url_is_used_when_there_is_no_main_server() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("settings.json"),
+            r#"{"llm_url": "http://old:9876", "servers": {"voice": {"url": "http://v:9876"}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(current(&start_server(), home.path()).url, "http://old:9876");
+    }
+
+    #[test]
+    fn a_missing_broken_or_odd_settings_file_gives_the_start_server() {
+        let home = tempfile::tempdir().unwrap();
+        let start = start_server();
+        assert_eq!(current(&start, home.path()).url, start.url, "missing");
+
+        for text in [
+            "{not json",
+            r#"{"servers": {"main": {"url": ""}}}"#,
+            r#"{"servers": {"main": {"url": 7}}}"#,
+            r#"{"llm_url": null}"#,
+            r#"{"llm_url": ""}"#,
+            r#"{}"#,
+        ] {
+            std::fs::write(home.path().join("settings.json"), text).unwrap();
+            assert_eq!(current(&start, home.path()).url, start.url, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_asking_follows_a_change_of_the_main_server() {
+        let home = tempfile::tempdir().unwrap();
+        let first =
+            fake_llama_swap_running(r#"{"running": [{"model": "first", "state": "ready"}]}"#).await;
+        let second =
+            fake_llama_swap_running(r#"{"running": [{"model": "second", "state": "ready"}]}"#)
+                .await;
+        let start = ModelServer {
+            url: first.clone(),
+            key: Some("k".into()),
+        };
+        let (status, mut updates) = watch::channel(Status::default());
+        let status = Arc::new(status);
+        let asking = tokio::spawn(keep_asking(
+            start,
+            home.path().to_path_buf(),
+            status.clone(),
+            Duration::from_millis(20),
+        ));
+
+        let asked = updates
+            .wait_for(|s| s.models.first().is_some_and(|m| m.model == "first"))
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(asked.error, None, "the start server answers");
+
+        std::fs::write(
+            home.path().join("settings.json"),
+            format!(r#"{{"servers": {{"main": {{"url": "{second}"}}}}}}"#),
+        )
+        .unwrap();
+        let moved = updates
+            .wait_for(|s| s.models.first().is_some_and(|m| m.model == "second"))
+            .await
+            .unwrap()
+            .clone();
+
+        assert_eq!(moved.error, None, "the second server answers");
+        asking.abort();
     }
 }
