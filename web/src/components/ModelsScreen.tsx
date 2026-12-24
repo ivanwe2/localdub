@@ -101,10 +101,14 @@ function TaskCard({ info, data, busy, onSaved }: { info: TaskInfo; data: ModelsO
   const [result, setResult] = useState<ModelTest | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  useEffect(() => {
+  // What's saved has changed: show that. Not in an effect, which would also run right after the card
+  // appears, and take back a model picked in that moment.
+  const [saved, setSaved] = useState(info);
+  if (saved.server !== info.server || saved.model !== info.model) {
+    setSaved(info);
     setServer(info.server);
     setModel(info.model);
-  }, [info.server, info.model]);
+  }
 
   const srv = data.servers.find((s) => s.name === server);
   const listed = srv?.models ?? [];
@@ -253,7 +257,11 @@ function Thinking({ data, onSaved }: { data: ModelsOverview; onSaved: () => void
   const [error, setError] = useState<string | null>(null);
   // follow the saved levels when they change, not on every refresh (that would drop unsaved picks)
   const saved = JSON.stringify(data.efforts);
-  useEffect(() => setLevels(JSON.parse(saved)), [saved]);
+  const [shown, setShown] = useState(saved);
+  if (shown !== saved) {
+    setShown(saved); // as in TaskCard: not in an effect
+    setLevels(JSON.parse(saved));
+  }
   const changes = Object.fromEntries(USES.map(([use]) => [use, levels[use]]).filter(([use, level]) => level !== data.efforts[use]));
 
   async function save() {
