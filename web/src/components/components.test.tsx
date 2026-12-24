@@ -413,6 +413,27 @@ const OVERVIEW = {
 };
 
 describe("Models", () => {
+  it("keeps a model picked the moment the page appears", async () => {
+    serve({ "GET /api/models": OVERVIEW });
+    const picked = new Promise<void>((done) => {
+      const watch = new MutationObserver(() => {
+        const text = screen.queryByRole("region", { name: "Text" });
+        if (!text) return;
+        watch.disconnect();
+        fireEvent.change(within(text).getByLabelText(/^Model/), { target: { value: "qwen38" } });
+        fireEvent.change(within(text).getByLabelText("Translation"), { target: { value: "low" } });
+        done();
+      });
+      watch.observe(document.body, { childList: true, subtree: true });
+    });
+    render(<ModelsScreen busy={false} />);
+    await picked;
+    const text = screen.getByRole("region", { name: "Text" });
+    expect(await within(text).findByRole("button", { name: "Save" })).toBeTruthy();
+    expect((within(text).getByLabelText(/^Model/) as HTMLSelectElement).value).toBe("qwen38");
+    expect((within(text).getByLabelText("Translation") as HTMLSelectElement).value).toBe("low");
+  });
+
   it("moves a task to another model, changes how hard it thinks, and tries the voice", async () => {
     const sent = serve({
       "GET /api/models": OVERVIEW,

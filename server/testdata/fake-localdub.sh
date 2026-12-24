@@ -44,6 +44,18 @@ if [ "$1" = "models" ]; then
   echo "$done"; exit 0
 fi
 
+# `check --notify`: checks other things too and exits 1 when any of them fails; only the
+# "notifications to ..." event says how the test message went
+if [ "$1" = "check" ]; then
+  case " $* " in
+    *" --notify "*)
+      echo '{"event": "check", "what": "ffmpeg", "ok": false, "hint": "apt-get install ffmpeg"}'
+      echo '{"event": "check", "what": "notifications to https://ntfy.sh/my-topic", "ok": true, "hint": ""}'
+      echo '{"event": "result", "status": "error", "exit_code": 1, "error": "some checks failed"}'
+      exit 1 ;;
+  esac
+fi
+
 # `voice <run>`: voice samples to compare, then it waits for a pick; `voice <run> --pick N`: picked
 if [ "$1" = "voice" ]; then
   echo "{\"event\": \"start\", \"command\": \"voice\", \"run\": \"$2\", \"channel\": \"c\", \"dir\": \"/tmp/runs/$2\"}"

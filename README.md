@@ -193,7 +193,9 @@ model on the CPU (`docker build --build-arg SPEAKER=0 .` leaves that out, about 
 runs, uploaded videos, `settings.json` and saved keys live in the volume `localdub-data`. It listens on
 this machine only, like the systemd service: reach it from elsewhere through an SSH tunnel. Model
 servers can also be set later on the *Models* screen (a llama-swap on the Docker host itself is
-`http://host.docker.internal:9876`, the default).
+`http://host.docker.internal:9876`, the default). The same screen turns on phone notifications
+(*Notifications on your phone*, below the models); a protected ntfy topic's token goes in `NTFY_TOKEN`,
+and your own ntfy server's address in `NTFY_TOKEN_SERVER` (see `compose.yaml`).
 
 **Guides.** The command line step by step, every file you edit and what to do when something goes
 wrong: [docs/cli.md](docs/cli.md). For AI agents: `localdub guide` prints the whole loop (commands,
@@ -373,12 +375,15 @@ a 9:16 preview, their cuts moved a sentence at a time.
 the bell in the top bar turns on browser notifications (the page tells you when a run waits for a
 review or ends, while its tab is in the background; browsers allow it on http://localhost, so
 through the tunnel). For your phone, even with the page closed, the engine can push a message through
-[ntfy](https://ntfy.sh): set `"notify": {"ntfy": "https://ntfy.sh/<a topic only you know>"}` in
-`~/dub/settings.json` (optionally `"page_url": "http://localhost:8080"` to open the run from the
-message; `$NTFY_TOKEN` for a protected topic), subscribe to the topic in the ntfy app, and try it with
-`localdub check --notify`. It's sent after `run`, `shorts`, `voice` and `line` when they ran at least
-a minute (`notify.min_seconds`). An ntfy.sh topic is readable by anyone who knows its name, and a
-message holds the run's name (and an error's first line): pick an unguessable topic or run your own.
+[ntfy](https://ntfy.sh): set it on the page (*Models*, then *Notifications on your phone*), or in
+`~/dub/settings.json` as `"notify": {"ntfy": "https://ntfy.sh/<a topic only you know>"}` (optionally
+`"page_url": "http://localhost:8080"` to open the run from the message; `$NTFY_TOKEN` for a protected
+topic: it's sent only to `https://ntfy.sh`, or to your own ntfy server when `$NTFY_TOKEN_SERVER` names it,
+whatever the topic's address says), subscribe to the topic in the ntfy app, and
+try it with *Send a test* on the page or `localdub check --notify`. It's sent after `run`, `shorts`,
+`voice` and `line` when they ran at least a minute (`notify.min_seconds`). An ntfy.sh topic is readable
+by anyone who knows its name, and a message holds the run's name (and an error's first line): pick an
+unguessable topic or run your own.
 
 To put it on a Linux machine (no Rust or Node needed there): CI builds the package (one static
 server binary plus the page) on every merge to `main` that changes it, and publishes it on the
@@ -443,6 +448,9 @@ The API:
 | `POST /api/queue/<id>/continue` | go on with an entry that waits for a person or failed: back to `queued` |
 | `GET /api/job`, `GET /api/job/events` | the current run (with its latest model requests and log, start and stage times, stage timings, line-by-line progress), and live as Server-Sent Events |
 | `GET /api/status`, `GET /api/status/events` | the models llama-swap has running and each GPU's load, memory, temperature and power, live every 2 s |
+| `GET /api/notify` | the ntfy topic and the page's address from `settings.json` (`""` for one not set) |
+| `PUT /api/notify` | set them: `{"ntfy": "https://ntfy.sh/my-topic", "page_url": "http://localhost:8080"}` (an empty `ntfy` turns notifications off; 422 with the reason for a wrong address) |
+| `POST /api/notify/test` | send a test message through the engine (`localdub check --notify`): `{"ok": true, "detail": ""}`, or `ok` false with why not |
 | `GET /files/<run>/<path>` | a run's files |
 | `GET /videos/<file>` | an uploaded or downloaded video (the page previews a Shorts-only run's original with it) |
 

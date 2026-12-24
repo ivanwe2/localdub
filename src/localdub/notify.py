@@ -6,7 +6,9 @@ ntfy server), with settings.json
 
 It's sent after `run`, `shorts`, `voice` and `line` when they ran for at least `min_seconds` (so a quick
 "still waiting" doesn't buzz your phone). `page_url` makes the message open the web app on that run.
-A token for a protected topic comes from $NTFY_TOKEN. Sending can't fail a command: a problem is logged.
+A token for a protected topic comes from $NTFY_TOKEN. It goes only to https://ntfy.sh, or to the server in
+$NTFY_TOKEN_SERVER: the topic can be changed on the page, and whoever does that mustn't get the token.
+Sending can't fail a command: a problem is logged.
 
 Anyone who knows an ntfy.sh topic's name can read it: pick one nobody would guess, or run your own ntfy.
 The message holds the run's name and, after an error, its first line.
@@ -22,6 +24,7 @@ import urllib.parse
 import urllib.request
 
 COMMANDS = ("run", "shorts", "voice", "line")
+TOKEN_SERVER = "https://ntfy.sh"  # where $NTFY_TOKEN goes unless $NTFY_TOKEN_SERVER names another
 
 _WAITS = {
     "review1": ("Review 1 is ready: the transcript", "review"),
@@ -56,6 +59,28 @@ def message(command: str, rc: int, result: dict) -> dict:
     return {"title": f"{run}: done", "message": text, "tags": ["white_check_mark"], "page": "studio"}
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect would take the token to another server, and arrive there without the message."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirects)
+
+
+def _server(url: str) -> tuple[str, str, int] | None:
+    """The scheme, host and port of an address; None if it isn't a plain http(s) one."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc or "\\" in parts.netloc:
+        return None
+    return parts.scheme, parts.hostname, port or (443 if parts.scheme == "https" else 80)
+
+
 def send(cfg: dict, note: dict, run: str | None = None, timeout: float = 10) -> str | None:
     """Publish `note` (from message()) to the ntfy topic in `cfg`; None if it went, else why not."""
     url = (cfg.get("ntfy") or "").rstrip("/")
@@ -68,14 +93,22 @@ def send(cfg: dict, note: dict, run: str | None = None, timeout: float = 10) -> 
         route = f"#/{note['page']}/{urllib.parse.quote(run)}" if run and note["page"] != "studio" else "#/"
         body["click"] = f"{page_url}/{route}"
     headers = {"Content-Type": "application/json"}
-    if token := os.environ.get("NTFY_TOKEN"):
+    token = os.environ.get("NTFY_TOKEN")
+    token_server = os.environ.get("NTFY_TOKEN_SERVER") or TOKEN_SERVER
+    token_fits = _server(base) is not None and _server(base) == _server(token_server)
+    if token and token_fits:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(base + "/", data=json.dumps(body).encode(), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _opener.open(req, timeout=timeout) as r:
             r.read()
         return None
     except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            return f"ntfy answered HTTP {e.code}: it's at another address now, use that one"
+        if e.code in (401, 403) and token and not token_fits:
+            return (f"ntfy answered HTTP {e.code}. NTFY_TOKEN goes only to {token_server}: "
+                    f"if it's for {base}, set NTFY_TOKEN_SERVER to that")
         return f"ntfy answered HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         return f"ntfy can't be reached: {getattr(e, 'reason', e)}"

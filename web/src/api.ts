@@ -598,6 +598,33 @@ export async function testModel(task: string): Promise<ModelTest> {
   return (await sendJson("POST", "/api/models/test", { task })).json();
 }
 
+/** Where notifications go: the ntfy topic's address and the page a tap opens ("" when not set). */
+export interface Notify {
+  ntfy: string;
+  page_url: string;
+}
+
+/** How sending a test message went (POST /api/notify/test). */
+export interface NotifyTest {
+  ok: boolean;
+  detail: string;
+}
+
+/** The saved notification addresses, as settings.json has them. */
+export async function getNotify(): Promise<Notify> {
+  return (await check(await fetch("/api/notify"))).json();
+}
+
+/** Saves both addresses; returns what the server saved. */
+export async function saveNotify(notify: Notify): Promise<Notify> {
+  return (await sendJson("PUT", "/api/notify", notify)).json();
+}
+
+/** Sends a test message to the saved topic (the engine does it). */
+export async function testNotify(): Promise<NotifyTest> {
+  return (await check(await fetch("/api/notify/test", { method: "POST" }))).json();
+}
+
 /** Where the browser fetches one of a run's files. */
 export function fileUrl(run: string, path: string): string {
   const parts = [run, ...path.split("/")].map(encodeURIComponent);

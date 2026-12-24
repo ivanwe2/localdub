@@ -290,7 +290,7 @@ writes its part for you. The ones you're most likely to touch:
 | `tts_languages` | en, de, fr, it, pt, es, ru | what channels can be dubbed into |
 | `nemo.backend`, `demucs.backend` | `http` | `local`: run Nemotron or Demucs on this machine instead |
 | `shorts.count`, `shorts.min_seconds`, `shorts.max_seconds` | 6, 25, 60 | how many Shorts are proposed, and how long |
-| `notify.ntfy` | (off) | an ntfy topic's address (`https://ntfy.sh/<a topic only you know>`): a push message when `run`, `shorts`, `voice` or `line` waits for you or ends after at least `notify.min_seconds` (60); `notify.page_url` (e.g. `http://localhost:8080`) opens the run from it; `$NTFY_TOKEN` for a protected topic. Test: `localdub check --notify` |
+| `notify.ntfy` | (off) | an ntfy topic's address (`https://ntfy.sh/<a topic only you know>`): a push message when `run`, `shorts`, `voice` or `line` waits for you or ends after at least `notify.min_seconds` (60); `notify.page_url` (e.g. `http://localhost:8080`) opens the run from it; `$NTFY_TOKEN` for a protected topic, sent only to `https://ntfy.sh` or the server in `$NTFY_TOKEN_SERVER`. Set it on the page (*Models*, then *Notifications on your phone*) or here. Test: `localdub check --notify` |
 
 ## When something goes wrong
 
