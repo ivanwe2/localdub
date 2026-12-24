@@ -10,7 +10,9 @@
 //!                           "192.168.0.71:8080,llama-cpp:8080" (localhost always works)
 //!   LOCALDUB_WEB            the built web UI (default: web/dist or ../web/dist, if it exists)
 //!   LOCALDUB_MODELS_URL     llama-swap, for the models' and GPUs' status (default
-//!                           http://127.0.0.1:9876; "none" turns the status off)
+//!                           http://127.0.0.1:9876; "none" turns the status off). It is only the
+//!                           starting address: the Models screen's choice in settings.json
+//!                           (`servers.main.url`, else `llm_url`) is followed without a restart.
 //!   LLAMA_API_KEY           its API key (the service reads it from /etc/llama.env)
 //!   LOCALDUB_YTDLP          yt-dlp's command, for downloading videos from links (default `yt-dlp`;
 //!                           "none" turns downloads off)
@@ -75,6 +77,7 @@ async fn main() -> std::io::Result<()> {
         };
         tokio::spawn(keep_asking(
             server.clone(),
+            state.home.clone(),
             state.status.clone(),
             Duration::from_secs(2),
         ));

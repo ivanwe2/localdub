@@ -821,7 +821,10 @@ async fn test_model(
 /// GET /api/status: the models and GPUs right now (asked on the spot).
 async fn get_status(State(state): State<AppState>) -> Json<Status> {
     match &state.models {
-        Some(server) => Json(status::ask(&state.client, server).await),
+        Some(server) => {
+            let server = status::current(server, &state.home);
+            Json(status::ask(&state.client, &server).await)
+        }
         None => Json(Status {
             error: Some("no model server configured (LOCALDUB_MODELS_URL)".to_string()),
             ..Status::default()
@@ -839,7 +842,8 @@ async fn status_events(
     if let Some(server) = &state.models
         && never_asked
     {
-        let fresh = status::ask(&state.client, server).await;
+        let server = status::current(server, &state.home);
+        let fresh = status::ask(&state.client, &server).await;
         state.status.send_replace(fresh);
     }
     let updates = WatchStream::new(state.status.subscribe())
@@ -2028,6 +2032,39 @@ mod tests {
         assert_eq!(odd["state"], "done", "{odd}");
         assert_eq!(odd["video"]["name"], "yt-odd1-Odd-name.mp4");
         assert!(home.path().join("videos/yt-odd1-Odd-name.mp4").is_file());
+    }
+
+    #[tokio::test]
+    async fn the_status_follows_the_models_screen_without_a_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path()).with_models(ModelServer {
+            url: "http://127.0.0.1:1".into(),
+            key: None,
+        });
+
+        let (_, before) = get_json(app(state.clone()), "/api/status").await;
+        assert!(
+            before["error"]
+                .as_str()
+                .unwrap()
+                .contains("http://127.0.0.1:1"),
+            "{before}"
+        );
+
+        std::fs::write(
+            home.path().join("settings.json"),
+            r#"{"servers": {"main": {"url": "http://127.0.0.1:2"}}}"#,
+        )
+        .unwrap();
+        let (_, after) = get_json(app(state), "/api/status").await;
+
+        assert!(
+            after["error"]
+                .as_str()
+                .unwrap()
+                .contains("http://127.0.0.1:2"),
+            "{after}"
+        );
     }
 
     #[tokio::test]
