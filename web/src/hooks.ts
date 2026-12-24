@@ -8,10 +8,13 @@ import {
   type Download,
   followDownload,
   followJob,
+  followQueue,
   followStatus,
   type Job,
   listChannels,
+  listQueue,
   listRuns,
+  type QueueEntry,
   type RunSummary,
   type Status,
 } from "./api";
@@ -38,6 +41,29 @@ export function useDownload(): Download | null {
   const [download, setDownload] = useState<Download | null>(null);
   useEffect(() => followDownload(setDownload), []);
   return download;
+}
+
+/** The queue's entries, live; loaded once at the start too, as the events may come later. */
+export function useQueue(): QueueEntry[] {
+  const [entries, setEntries] = useState<QueueEntry[]>([]);
+  useEffect(() => {
+    let live = true;
+    let fromEvents = false; // the event stream already delivered a snapshot: the initial load is older
+    listQueue()
+      .then((list) => {
+        if (live && !fromEvents) setEntries(list);
+      })
+      .catch(() => {});
+    const stop = followQueue((next) => {
+      fromEvents = true;
+      if (live) setEntries(next);
+    });
+    return () => {
+      live = false;
+      stop();
+    };
+  }, []);
+  return entries;
 }
 
 /** The runs on disk, loaded again whenever the job starts, stops or changes stage. */

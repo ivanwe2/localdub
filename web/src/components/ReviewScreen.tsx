@@ -4,8 +4,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { type Channel, continueRun, fileUrl, getReview, getSegments, type Review, type RunSummary, saveReview, type Segment } from "../api";
-import { approve, setVoiceLine } from "../format";
+import { type Channel, continueInQueue, continueRun, fileUrl, getReview, getSegments, type QueueEntry, type Review, type RunSummary, saveReview, type Segment } from "../api";
+import { approve, canContinueInQueue, queueEntryFor, setVoiceLine } from "../format";
 import { go } from "../hooks";
 import {
   type Block,
@@ -71,9 +71,10 @@ type ReviewScreenProps = {
   channels: Channel[];
   busy: boolean;
   onChange: () => void;
+  queue?: QueueEntry[];
 };
 
-export default function ReviewScreen({ name, runs, channels, busy, onChange }: ReviewScreenProps) {
+export default function ReviewScreen({ name, runs, channels, busy, onChange, queue = [] }: ReviewScreenProps) {
   const run = runs.find((r) => r.name === name) ?? null;
   const kind = run?.waiting_for?.kind;
   if (!name || (run && kind !== "review1" && kind !== "review2")) {
@@ -103,12 +104,12 @@ export default function ReviewScreen({ name, runs, channels, busy, onChange }: R
       </>
     );
   }
-  return <ReviewEditor key={name} name={name} run={run} channels={channels} busy={busy} onChange={onChange} />;
+  return <ReviewEditor key={name} name={name} run={run} channels={channels} busy={busy} onChange={onChange} queue={queue} />;
 }
 
-type EditorProps = { name: string; run: RunSummary | null; channels: Channel[]; busy: boolean; onChange: () => void };
+type EditorProps = { name: string; run: RunSummary | null; channels: Channel[]; busy: boolean; onChange: () => void; queue: QueueEntry[] };
 
-function ReviewEditor({ name, run, channels, busy, onChange }: EditorProps) {
+function ReviewEditor({ name, run, channels, busy, onChange, queue }: EditorProps) {
   const [review, setReview] = useState<Review | null>(null);
   const [original, setOriginal] = useState("");
   const [text, setText] = useState("");
@@ -146,6 +147,9 @@ function ReviewEditor({ name, run, channels, busy, onChange }: EditorProps) {
     if (block != null) setLooked((s) => new Set(s).add(block));
   }
 
+  const entry = queueEntryFor(name, queue);
+  const inQueue = entry != null && canContinueInQueue(entry);
+
   async function save(andContinue: boolean) {
     setError(null);
     setWorking(true);
@@ -155,7 +159,8 @@ function ReviewEditor({ name, run, channels, busy, onChange }: EditorProps) {
       setText(final);
       setSaved(true);
       if (andContinue) {
-        await continueRun(name);
+        if (entry && inQueue) await continueInQueue(entry.id);
+        else await continueRun(name);
         onChange();
         go({ page: "studio" });
       }
@@ -301,13 +306,14 @@ function ReviewEditor({ name, run, channels, busy, onChange }: EditorProps) {
           )}
           <ErrorText error={error} />
           <div className="stack" style={{ gap: 10 }}>
-            <button type="button" className="btn go wide" style={{ minHeight: 44 }} disabled={working || busy} onClick={() => save(true)}>
+            <button type="button" className="btn go wide" style={{ minHeight: 44 }} disabled={working || (busy && !inQueue)} onClick={() => save(true)}>
               {transcript ? (shortsOnly ? "Approve and find the Shorts" : "Approve and translate") : "Approve and voice it"}
             </button>
             <button type="button" className="btn wide" disabled={working || saved} onClick={() => save(false)}>
               {saved ? "Saved" : "Save, approve later"}
             </button>
-            {busy && <span className="small muted">A run is on air; approving waits until it’s done.</span>}
+            {busy && !inQueue && <span className="small muted">A run is on air; approving waits until it’s done.</span>}
+            {inQueue && <span className="small muted">The queue goes on with it when the GPUs are free.</span>}
           </div>
         </aside>
       </div>

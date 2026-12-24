@@ -5,7 +5,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { Channel, Job, RunSummary, Segment } from "../api";
+import type { Channel, Job, QueueEntry, RunSummary, Segment } from "../api";
 import { useNotices } from "../hooks";
 import Header from "./Header";
 import LineFixer from "./LineFixer";
@@ -133,6 +133,95 @@ describe("New run", () => {
     expect(body).toMatchObject({ channel: "clips", shorts_only: true, shorts: 1, source: "bg", no_review: true });
     expect(body.target).toBeUndefined();
   });
+
+  it("adds a listed video to the queue with its video, channel and name and says it was added", async () => {
+    const sent = serve({
+      "GET /api/videos": [{ name: "market.mp4", path: "/root/dub/videos/market.mp4", bytes: 1000 }],
+      "POST /api/queue": { id: "q1", name: "market", channel: "studio", video: "/root/dub/videos/market.mp4", url: null, no_review: true, shorts: 0, shorts_only: false, source: null, target: null, speaker: null, state: "queued", waiting_for: null, error: null, added_ms: 1 },
+    });
+    render(<NewRun busy={false} channels={channels} onStarted={() => {}} />);
+
+    fireEvent.change(screen.getByLabelText(/^Channel/), { target: { value: "studio" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Use" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add to the queue" }));
+
+    await screen.findByText(/Added/);
+    const post = sent.find((s) => s.method === "POST")!;
+    expect(post.url).toBe("/api/queue");
+    expect(JSON.parse(post.body!)).toMatchObject({ video: "/root/dub/videos/market.mp4", channel: "studio", name: "market" });
+    expect(screen.getByText(/to the queue\./)).toBeTruthy();
+    expect((screen.getByLabelText(/Run name/) as HTMLInputElement).value).toBe("");
+  });
+
+  it("queues a typed link as url with the name from nameFromLink", async () => {
+    const sent = serve({
+      "GET /api/videos": [],
+      "POST /api/queue": { id: "q1", name: "market-day", channel: "studio", video: null, url: "https://example.com/clips/market-day.mp4", no_review: true, shorts: 0, shorts_only: false, source: null, target: null, speaker: null, state: "queued", waiting_for: null, error: null, added_ms: 1 },
+    });
+    render(<NewRun busy={false} channels={channels} onStarted={() => {}} />);
+
+    fireEvent.change(screen.getByLabelText(/^Channel/), { target: { value: "studio" } });
+    fireEvent.click(screen.getByRole("button", { name: "From a link" }));
+    fireEvent.change(screen.getByLabelText(/Link to the video/), { target: { value: "https://example.com/clips/market-day.mp4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add to the queue" }));
+
+    await waitFor(() => expect(sent.some((s) => s.method === "POST")).toBe(true));
+    const body = JSON.parse(sent.find((s) => s.method === "POST")!.body!);
+    expect(body).toMatchObject({ url: "https://example.com/clips/market-day.mp4", name: "market-day", channel: "studio" });
+    expect(body.video).toBeUndefined();
+    expect((screen.getByLabelText(/Link to the video/) as HTMLInputElement).value).toBe("");
+  });
+
+  it("Add to the queue works while a run is on air", async () => {
+    const sent = serve({
+      "GET /api/videos": [{ name: "market.mp4", path: "/root/dub/videos/market.mp4", bytes: 1000 }],
+      "POST /api/queue": { id: "q1", name: "market", channel: "studio", video: "/root/dub/videos/market.mp4", url: null, no_review: true, shorts: 0, shorts_only: false, source: null, target: null, speaker: null, state: "queued", waiting_for: null, error: null, added_ms: 1 },
+    });
+    render(<NewRun busy channels={channels} onStarted={() => {}} />);
+
+    fireEvent.change(screen.getByLabelText(/^Channel/), { target: { value: "studio" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Use" }));
+    expect(screen.getByRole("button", { name: "A run is on air…" })).toHaveProperty("disabled", true);
+    const add = screen.getByRole("button", { name: "Add to the queue" });
+    expect(add).toHaveProperty("disabled", false);
+    fireEvent.click(add);
+
+    await waitFor(() => expect(sent.some((s) => s.method === "POST" && s.url === "/api/queue")).toBe(true));
+  });
+
+  it("a link typed after choosing a video is queued as url, not the old video", async () => {
+    const sent = serve({
+      "GET /api/videos": [{ name: "market.mp4", path: "/root/dub/videos/market.mp4", bytes: 1000 }],
+      "POST /api/queue": { id: "q1", name: "market-day", channel: "studio", video: null, url: "https://example.com/clips/market-day.mp4", no_review: true, shorts: 0, shorts_only: false, source: null, target: null, speaker: null, state: "queued", waiting_for: null, error: null, added_ms: 1 },
+    });
+    render(<NewRun busy={false} channels={channels} onStarted={() => {}} />);
+
+    fireEvent.change(screen.getByLabelText(/^Channel/), { target: { value: "studio" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Use" }));
+    fireEvent.click(screen.getByRole("button", { name: "From a link" }));
+    fireEvent.change(screen.getByLabelText(/Link to the video/), { target: { value: "https://example.com/clips/market-day.mp4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add to the queue" }));
+
+    await waitFor(() => expect(sent.some((s) => s.method === "POST" && s.url === "/api/queue")).toBe(true));
+    const body = JSON.parse(sent.find((s) => s.method === "POST" && s.url === "/api/queue")!.body!);
+    expect(body).toMatchObject({ url: "https://example.com/clips/market-day.mp4", name: "market-day", channel: "studio" });
+    expect(body.video).toBeUndefined();
+  });
+
+  it("with an empty Channel nothing is sent to the queue", async () => {
+    const sent = serve({
+      "GET /api/videos": [{ name: "market.mp4", path: "/root/dub/videos/market.mp4", bytes: 1000 }],
+      "POST /api/queue": { id: "q1", name: "market", channel: "studio", video: "/root/dub/videos/market.mp4", url: null, no_review: true, shorts: 0, shorts_only: false, source: null, target: null, speaker: null, state: "queued", waiting_for: null, error: null, added_ms: 1 },
+    });
+    render(<NewRun busy={false} channels={channels} onStarted={() => {}} />);
+
+    fireEvent.change(screen.getByLabelText(/^Channel/), { target: { value: "" } }); // a previous test may have left one remembered
+    fireEvent.click(await screen.findByRole("button", { name: "Use" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add to the queue" }));
+
+    // the form's own check stops it: the Channel is the missing field
+    expect(sent.some((s) => s.method === "POST")).toBe(false);
+  });
 });
 
 const SAMPLES = {
@@ -238,6 +327,66 @@ describe("Review 1", () => {
     const saved = sent.find((s) => s.method === "PUT")!.body!;
     expect(saved.split("\n")[0]).toBe("status: approved");
     expect(saved).toContain("BG: Хлебарят Кирчо ни дава питка.");
+  });
+});
+
+describe("Continuing in the queue", () => {
+  const entry = (over: Partial<QueueEntry>): QueueEntry => ({
+    id: "q1",
+    name: "market",
+    channel: "studio",
+    video: "/root/dub/videos/market.mp4",
+    url: null,
+    no_review: false,
+    shorts: 0,
+    shorts_only: false,
+    source: null,
+    target: null,
+    speaker: null,
+    state: "waiting",
+    waiting_for: "review1",
+    error: null,
+    added_ms: 1,
+    ...over,
+  });
+
+  it("approving a review of a waiting queue entry puts it back in line instead of continuing the run", async () => {
+    const waiting = run({ done: ["prep", "separate", "transcribe", "spelling"], waiting_for: { kind: "review1", lang: null, file: "review-1-transcript.txt" } });
+    const sent = serve({
+      "GET /api/runs/market/review": { kind: "review1", lang: null, file: "review-1-transcript.txt", text: REVIEW1 },
+      "PUT /api/runs/market/review": "",
+      "POST /api/queue/q1/continue": entry({ state: "queued", waiting_for: null }),
+    });
+    render(<ReviewScreen name="market" runs={[waiting]} channels={channels} busy onChange={() => {}} queue={[entry({})]} />);
+
+    const approve = await screen.findByRole("button", { name: "Approve and translate" });
+    expect(approve).toHaveProperty("disabled", false); // the queue goes on with it
+    expect(screen.getByText("The queue goes on with it when the GPUs are free.")).toBeTruthy();
+    fireEvent.click(approve);
+
+    await waitFor(() => expect(sent.some((s) => s.url === "/api/queue/q1/continue")).toBe(true));
+    const writes = sent.filter((s) => s.method !== "GET").map((s) => `${s.method} ${s.url}`);
+    expect(writes).toEqual(["PUT /api/runs/market/review", "POST /api/queue/q1/continue"]);
+  });
+
+  it("without a queue entry approving while busy waits and then continues the run itself", async () => {
+    const waiting = run({ done: ["prep", "separate", "transcribe", "spelling"], waiting_for: { kind: "review1", lang: null, file: "review-1-transcript.txt" } });
+    const sent = serve({
+      "GET /api/runs/market/review": { kind: "review1", lang: null, file: "review-1-transcript.txt", text: REVIEW1 },
+      "PUT /api/runs/market/review": "",
+      "POST /api/runs/market/continue": { run: "market" },
+    });
+    render(<ReviewScreen name="market" runs={[waiting]} channels={channels} busy onChange={() => {}} />);
+
+    const approve = await screen.findByRole("button", { name: "Approve and translate" });
+    expect(approve).toHaveProperty("disabled", true);
+    expect(screen.getByText("A run is on air; approving waits until it’s done.")).toBeTruthy();
+
+    cleanup();
+    render(<ReviewScreen name="market" runs={[waiting]} channels={channels} busy={false} onChange={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Approve and translate" }));
+    await waitFor(() => expect(sent.some((s) => s.url === "/api/runs/market/continue")).toBe(true));
+    expect(sent.some((s) => s.url.startsWith("/api/queue"))).toBe(false);
   });
 });
 

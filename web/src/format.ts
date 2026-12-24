@@ -1,6 +1,6 @@
 // Small pure helpers for the page; tested in format.test.ts.
 
-import type { Channel, Download, Job, Language, StartRequest } from "./api";
+import type { Channel, Download, Job, Language, QueueEntry, StartRequest } from "./api";
 
 /** The channel with this name (ignoring spaces around it), if it exists. */
 export function findChannel(name: string, channels: Channel[]): Channel | undefined {
@@ -106,6 +106,89 @@ export function uploadName(fileName: string): string {
 /** A run name from a downloaded video's title: "Me at the zoo!" → "Me-at-the-zoo". */
 export function nameFromTitle(title: string): string {
   return clean(title, 64);
+}
+
+/**
+ * A run name from a link: a YouTube link's video id as "yt-ID" (watch?v=ID, youtu.be/ID or
+ * /shorts/ID); any other link's last path piece without its extension; "" if it isn't a link.
+ */
+export function nameFromLink(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  const host = parsed.hostname.replace(/^www\./, "").toLowerCase();
+  const parts = parsed.pathname.split("/").filter(Boolean).map(decoded);
+  let id = "";
+  if (host === "youtu.be") id = parts[0] ?? "";
+  else if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+    if (parts[0] === "watch") id = parsed.searchParams.get("v") ?? "";
+    else if (parts[0] === "shorts") id = parts[1] ?? "";
+  }
+  if (id) {
+    const safe = clean(id, 64 - "yt-".length); // the prefix counts towards the 64-character limit
+    if (safe) return `yt-${safe}`;
+  }
+  const last = parts[parts.length - 1] ?? "";
+  const dot = last.lastIndexOf(".");
+  return clean(dot > 0 ? last.slice(0, dot) : last, 64);
+}
+
+/** A path piece of a link as it reads, not percent-encoded. */
+function decoded(piece: string): string {
+  try {
+    return decodeURIComponent(piece);
+  } catch {
+    return piece;
+  }
+}
+
+const QUEUE_WAITING: Record<string, string> = {
+  review1: "waits for review 1",
+  review2: "waits for review 2",
+  shorts: "waits for a Shorts pick",
+  voice: "waits for a voice pick",
+};
+
+/** What a queue entry is doing, in words. */
+export function queueStateText(entry: Pick<QueueEntry, "state" | "waiting_for" | "error">): string {
+  switch (entry.state) {
+    case "queued":
+      return "in line";
+    case "downloading":
+      return "downloading";
+    case "running":
+      return "on air";
+    case "waiting":
+      return QUEUE_WAITING[entry.waiting_for ?? ""] ?? "waits for you";
+    case "done":
+      return "done";
+    case "failed":
+      return entry.error ? `failed: ${entry.error}` : "failed";
+  }
+}
+
+/** The ids with one moved up (-1) or down (+1); unchanged at the ends or for an unknown id. */
+export function moveEntry(ids: string[], id: string, delta: number): string[] {
+  const next = [...ids];
+  const at = next.indexOf(id);
+  const to = at + delta;
+  if (at === -1 || to < 0 || to >= next.length) return next;
+  [next[at], next[to]] = [next[to], next[at]];
+  return next;
+}
+
+/** The queue entry for this run that isn't done yet, if there is one. */
+export function queueEntryFor(run: string, entries: QueueEntry[]): QueueEntry | null {
+  return entries.find((entry) => entry.name === run && entry.state !== "done") ?? null;
+}
+
+/** Whether the queue can put this entry back in line: it waits for a person or it failed. */
+export function canContinueInQueue(entry: Pick<QueueEntry, "state">): boolean {
+  return entry.state === "waiting" || entry.state === "failed";
 }
 
 type DownloadProgress = Pick<Download, "part" | "parts" | "downloaded_bytes" | "total_bytes">;
