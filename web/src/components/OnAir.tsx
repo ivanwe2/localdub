@@ -5,16 +5,18 @@ import { type ReactNode, useEffect, useMemo, useState } from "react";
 
 import {
   type Channel,
+  continueInQueue,
   continueRun,
   fileUrl,
   getSegments,
   getWaveform,
   type Job,
+  type QueueEntry,
   type RunSummary,
   type Segment,
   type Waveform,
 } from "../api";
-import { usd, waitingText } from "../format";
+import { canContinueInQueue, queueEntryFor, usd, waitingText } from "../format";
 import { go, useNow } from "../hooks";
 import { clips, peaksPath, rulerTicks, stageName, stageStrip, timecode } from "../studio";
 import { ErrorText, message } from "./common";
@@ -28,9 +30,10 @@ type OnAirProps = {
   busy: boolean;
   onChange: () => void;
   backToAir?: () => void; // set when another run than the one on air is shown
+  queue?: QueueEntry[];
 };
 
-export default function OnAir({ name, run, job, channels, busy, onChange, backToAir }: OnAirProps) {
+export default function OnAir({ name, run, job, channels, busy, onChange, backToAir, queue = [] }: OnAirProps) {
   const [segments, setSegments] = useState<Segment[]>([]);
   const [wave, setWave] = useState<Waveform | null>(null);
   const [watching, setWatching] = useState(false);
@@ -106,6 +109,8 @@ export default function OnAir({ name, run, job, channels, busy, onChange, backTo
   const waitingKind = job?.state === "waiting" ? job.waiting_for?.kind : !job || job.state !== "running" ? run?.waiting_for?.kind : undefined;
   const page = waitingKind === "voice" ? "voices" : waitingKind === "shorts" ? "shorts" : "review";
   const video = run?.files.video;
+  const entry = queueEntryFor(name, queue);
+  const inQueue = entry != null && canContinueInQueue(entry);
 
   let status: ReactNode = null;
   if (running) {
@@ -137,9 +142,19 @@ export default function OnAir({ name, run, job, channels, busy, onChange, backTo
     status = (
       <div className="row">
         <span className="error">{job?.state === "failed" ? job.error : `Stopped after ${stageName(run?.done.at(-1) ?? "the start")}.`}</span>
-        <button type="button" className="btn" disabled={busy} onClick={() => act(() => continueRun(name))}>
-          Continue
-        </button>
+        {entry && !inQueue ? (
+          <span className="muted">in the queue</span>
+        ) : (
+          <button
+            type="button"
+            className="btn"
+            disabled={busy && !inQueue}
+            onClick={() => act(() => (entry && inQueue ? continueInQueue(entry.id) : continueRun(name)))}
+          >
+            Continue
+          </button>
+        )}
+        {inQueue && <span className="small muted">The queue goes on with it when the GPUs are free.</span>}
       </div>
     );
   } else if (run?.finished) {

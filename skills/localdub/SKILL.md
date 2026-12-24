@@ -26,6 +26,8 @@ The essentials:
   stdin) or `--new-take`; `check.txt` in the run lists the lines worth a listen.
 - One run at a time. Never put an API key on a command line (`localdub models --server NAME
   --key-stdin` reads it from stdin).
+- For several videos, with the localdub server running, use its queue (`POST /api/queue`; see the
+  guide's queue section).
 - Only clone voices of people who agreed, and only process videos the person has the rights to.
 
 To install this skill for Claude Code: `cp -r skills/localdub ~/.claude/skills/` (other agents can

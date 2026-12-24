@@ -1,17 +1,27 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment jsdom
 
-import { type Channel, fileUrl, type Job, type Language } from "./api";
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import * as api from "./api";
+import { type Channel, fileUrl, type Job, type Language, type QueueEntry } from "./api";
+import { useQueue } from "./hooks";
 import {
   approve,
+  canContinueInQueue,
   channelPair,
   defaultTarget,
   dictionaryNote,
   downloadText,
   findChannel,
+  moveEntry,
+  nameFromLink,
   nameFromTitle,
   partShare,
   languageFields,
   likenessShare,
+  queueEntryFor,
+  queueStateText,
   setVoiceLine,
   stretch,
   voiceLine,
@@ -28,6 +38,11 @@ import {
   uploadName,
   waitingText,
 } from "./format";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 const job = (over: Partial<Job>): Job => ({
   run: "market",
@@ -285,5 +300,108 @@ describe("money", () => {
     expect(usd(0.0025)).toBe("$0.0025");
     expect(priceText({ in: 2, out: 10 })).toBe("$2 in · $10 out per M tokens");
     expect(priceText({ in: 0.05, out: 0.2 })).toBe("$0.05 in · $0.2 out per M tokens");
+  });
+});
+
+describe("useQueue", () => {
+  it("keeps an event's newer entries when the initial load finishes later", async () => {
+    let finishInitialLoad!: (entries: QueueEntry[]) => void;
+    let onEntries!: (entries: QueueEntry[]) => void;
+    vi.spyOn(api, "listQueue").mockReturnValue(
+      new Promise((resolve) => {
+        finishInitialLoad = resolve;
+      }),
+    );
+    vi.spyOn(api, "followQueue").mockImplementation((callback) => {
+      onEntries = callback;
+      return () => {};
+    });
+
+    const { result } = renderHook(() => useQueue());
+    const newer: QueueEntry[] = [
+      { id: "q1", name: "first", channel: "studio", video: null, url: null, no_review: false, shorts: 0, shorts_only: false, source: null, target: null, speaker: null, state: "queued", waiting_for: null, error: null, added_ms: 1 },
+      { id: "q2", name: "second", channel: "studio", video: null, url: null, no_review: false, shorts: 0, shorts_only: false, source: null, target: null, speaker: null, state: "queued", waiting_for: null, error: null, added_ms: 2 },
+    ];
+    act(() => onEntries(newer));
+    expect(result.current).toEqual(newer);
+
+    await act(async () => finishInitialLoad([newer[0]]));
+
+    expect(result.current).toEqual(newer);
+  });
+});
+
+describe("the queue", () => {
+  const entry = (over: Partial<QueueEntry>): QueueEntry => ({
+    id: "q1",
+    name: "market",
+    channel: "mychannel",
+    video: "/root/dub/videos/market.mp4",
+    url: null,
+    no_review: false,
+    shorts: 0,
+    shorts_only: false,
+    source: null,
+    target: null,
+    speaker: null,
+    state: "queued",
+    waiting_for: null,
+    error: null,
+    added_ms: 1766000000000,
+    ...over,
+  });
+
+  it("makes a run name from a link", () => {
+    expect(nameFromLink("https://www.youtube.com/watch?v=abc123XYZ")).toBe("yt-abc123XYZ");
+    expect(nameFromLink("https://youtu.be/abc123XYZ?t=10")).toBe("yt-abc123XYZ");
+    expect(nameFromLink("https://www.youtube.com/shorts/abc123XYZ")).toBe("yt-abc123XYZ");
+    expect(nameFromLink("https://example.org/clips/My Clip (2).mp4")).toBe("My-Clip-2");
+    expect(nameFromLink("https://example.org/clips/--odd--")).toBe("odd");
+    expect(nameFromLink("not a link")).toBe("");
+    expect(nameFromLink("")).toBe("");
+  });
+
+  it("keeps a YouTube run name within 64 characters including the prefix", () => {
+    const id = "a".repeat(64);
+    expect(nameFromLink(`https://youtu.be/${id}`)).toBe(`yt-${"a".repeat(61)}`);
+  });
+
+  it("says what a queue entry is doing", () => {
+    expect(queueStateText(entry({ state: "queued" }))).toBe("in line");
+    expect(queueStateText(entry({ state: "downloading" }))).toBe("downloading");
+    expect(queueStateText(entry({ state: "running" }))).toBe("on air");
+    expect(queueStateText(entry({ state: "waiting", waiting_for: "review1" }))).toBe("waits for review 1");
+    expect(queueStateText(entry({ state: "waiting", waiting_for: "review2" }))).toBe("waits for review 2");
+    expect(queueStateText(entry({ state: "waiting", waiting_for: "shorts" }))).toBe("waits for a Shorts pick");
+    expect(queueStateText(entry({ state: "waiting", waiting_for: "voice" }))).toBe("waits for a voice pick");
+    expect(queueStateText(entry({ state: "waiting", waiting_for: null }))).toBe("waits for you");
+    expect(queueStateText(entry({ state: "done" }))).toBe("done");
+    expect(queueStateText(entry({ state: "failed", error: "no voice sample" }))).toBe("failed: no voice sample");
+    expect(queueStateText(entry({ state: "failed" }))).toBe("failed");
+  });
+
+  it("moves an entry up or down, and leaves it alone at the ends", () => {
+    const ids = ["q1", "q2", "q3"];
+    expect(moveEntry(ids, "q2", -1)).toEqual(["q2", "q1", "q3"]);
+    expect(moveEntry(ids, "q2", 1)).toEqual(["q1", "q3", "q2"]);
+    expect(moveEntry(ids, "q1", -1)).toEqual(ids);
+    expect(moveEntry(ids, "q3", 1)).toEqual(ids);
+    expect(moveEntry(ids, "q9", 1)).toEqual(ids);
+    expect(ids).toEqual(["q1", "q2", "q3"]);
+  });
+
+  it("finds the entry for a run that isn't done yet", () => {
+    const entries = [entry({ id: "q1", name: "market", state: "done" }), entry({ id: "q2", name: "market", state: "waiting" })];
+    expect(queueEntryFor("market", entries)?.id).toBe("q2");
+    expect(queueEntryFor("other", entries)).toBeNull();
+    expect(queueEntryFor("market", [entry({ state: "done" })])).toBeNull();
+  });
+
+  it("continues only an entry that waits or failed", () => {
+    expect(canContinueInQueue(entry({ state: "waiting" }))).toBe(true);
+    expect(canContinueInQueue(entry({ state: "failed" }))).toBe(true);
+    expect(canContinueInQueue(entry({ state: "queued" }))).toBe(false);
+    expect(canContinueInQueue(entry({ state: "running" }))).toBe(false);
+    expect(canContinueInQueue(entry({ state: "done" }))).toBe(false);
   });
 });

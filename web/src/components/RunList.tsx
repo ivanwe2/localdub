@@ -2,8 +2,8 @@
 
 import { useState } from "react";
 
-import { type Channel, continueRun, fileUrl, type Job, type RunSummary } from "../api";
-import { channelPair } from "../format";
+import { type Channel, continueInQueue, continueRun, fileUrl, type Job, type QueueEntry, type RunSummary } from "../api";
+import { canContinueInQueue, channelPair, queueEntryFor } from "../format";
 import { miniStrip, runState, timecode } from "../studio";
 import { ErrorText, message } from "./common";
 
@@ -18,9 +18,10 @@ type RunListProps = {
   onFocus: (name: string) => void;
   busy: boolean;
   onChange: () => void;
+  queue?: QueueEntry[];
 };
 
-export default function RunList({ runs, error, job, channels, focus, onFocus, busy, onChange }: RunListProps) {
+export default function RunList({ runs, error, job, channels, focus, onFocus, busy, onChange, queue = [] }: RunListProps) {
   const [filter, setFilter] = useState<Filter>("all");
   const states = runs.map((r) => ({ run: r, state: runState(r, job) }));
   const count = (f: Filter) => states.filter((s) => matches(f, s.state.cls)).length;
@@ -64,6 +65,7 @@ export default function RunList({ runs, error, job, channels, focus, onFocus, bu
             onFocus={() => onFocus(run.name)}
             busy={busy}
             onChange={onChange}
+            queue={queue}
           />
         ))}
       </div>
@@ -86,13 +88,16 @@ type RunRowProps = {
   onFocus: () => void;
   busy: boolean;
   onChange: () => void;
+  queue: QueueEntry[];
 };
 
-function RunRow({ run, state, job, channel, focused, onFocus, busy, onChange }: RunRowProps) {
+function RunRow({ run, state, job, channel, focused, onFocus, busy, onChange, queue }: RunRowProps) {
   const [error, setError] = useState<string | null>(null);
   const name = encodeURIComponent(run.name);
   const kind = run.waiting_for?.kind;
   const onAir = job?.run === run.name && job.state === "running";
+  const entry = queueEntryFor(run.name, queue);
+  const inQueue = entry != null && canContinueInQueue(entry);
   const transcribed = run.done.includes("spelling");
   const shortsOnly = run.mode === "shorts";
   const { video, subtitles, shorts } = run.files;
@@ -148,10 +153,19 @@ function RunRow({ run, state, job, channel, focused, onFocus, busy, onChange }: 
             Pick Shorts
           </a>
         )}
-        {!run.finished && !kind && !onAir && (
-          <button type="button" className="btn small" disabled={busy} onClick={() => act(() => continueRun(run.name))}>
-            Continue
-          </button>
+        {!run.finished && !kind && !onAir && entry && !inQueue && <span className="small muted">in the queue</span>}
+        {!run.finished && !kind && !onAir && (!entry || inQueue) && (
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="btn small"
+              disabled={busy && !inQueue}
+              onClick={() => act(() => (entry && inQueue ? continueInQueue(entry.id) : continueRun(run.name)))}
+            >
+              Continue
+            </button>
+            {inQueue && <span className="small muted">The queue goes on with it when the GPUs are free.</span>}
+          </div>
         )}
         {video && (
           <a className="btn small" href={fileUrl(run.name, video)} target="_blank" rel="noreferrer">

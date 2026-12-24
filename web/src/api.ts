@@ -213,6 +213,48 @@ export interface StartRequest {
 /** Only the translation's grammar uses it (first-person forms in gendered languages). */
 export type Speaker = "man" | "woman";
 
+/** Where a queue entry is in its life (server/src/queue.rs). */
+export type QueueState = "queued" | "downloading" | "running" | "waiting" | "done" | "failed";
+
+/** One entry of the queue: a video or a link, with its channel and options. */
+export interface QueueEntry {
+  id: string; // "q" + a number that only goes up
+  name: string;
+  channel: string;
+  video: string | null; // the file to dub; a link entry gets it when its download is done
+  url: string | null; // the link to download, for a link entry
+  no_review: boolean;
+  shorts: number;
+  shorts_only: boolean;
+  source: string | null;
+  target: string | null;
+  speaker: Speaker | null;
+  state: QueueState;
+  waiting_for: string | null; // the kind the run's result named: "review1", "review2", "shorts" or "voice"
+  error: string | null;
+  added_ms: number; // ms since 1970, like Date.now()
+}
+
+/** The queue as the server holds it: the next id to give out and the entries in run order. */
+export interface Queue {
+  next_id: number;
+  entries: QueueEntry[];
+}
+
+/** The body of POST /api/queue: a video or a link, and the rest of a start request. */
+export interface QueueAddRequest {
+  video?: string;
+  url?: string;
+  channel: string;
+  name: string;
+  no_review: boolean;
+  shorts: number;
+  shorts_only?: boolean;
+  source?: string;
+  target?: string;
+  speaker?: Speaker;
+}
+
 /** A channel and the languages it dubs from and into (server/src/channels.rs). */
 export interface Channel {
   name: string;
@@ -296,6 +338,7 @@ export interface Download {
   video: Video | null; // when done
   error: string | null;
   log: string[]; // yt-dlp's warnings and errors
+  queue_entry: string | null; // the queue entry that started this download, if any
 }
 
 /** Downloads the video at this link into the server's videos folder (one download at a time). */
@@ -306,6 +349,38 @@ export function startDownload(url: string): Promise<Download> {
 /** Calls `onDownload` with the download now and every time it changes; returns a stop function. */
 export function followDownload(onDownload: (download: Download | null) => void): () => void {
   return follow("/api/download/events", onDownload);
+}
+
+/** The queue's entries, in run order. */
+export async function listQueue(): Promise<QueueEntry[]> {
+  const queue: Queue = await (await check(await fetch("/api/queue"))).json();
+  return queue.entries;
+}
+
+/** Calls `onEntries` with the queue's entries now and on every change; returns a stop function. */
+export function followQueue(onEntries: (entries: QueueEntry[]) => void): () => void {
+  return follow<Queue>("/api/queue/events", (queue) => onEntries(queue.entries));
+}
+
+/** Adds a video or a link to the end of the queue. */
+export function addToQueue(request: QueueAddRequest): Promise<QueueEntry> {
+  return post<QueueEntry>("/api/queue", request);
+}
+
+/** Puts the entries in this order (every id exactly once); returns the queue as it is now. */
+export async function reorderQueue(ids: string[]): Promise<QueueEntry[]> {
+  const queue: Queue = await (await sendJson("PUT", "/api/queue/order", { ids })).json();
+  return queue.entries;
+}
+
+/** Takes an entry out of the queue; its run on disk stays. */
+export async function removeFromQueue(id: string): Promise<void> {
+  await check(await fetch(`/api/queue/${encodeURIComponent(id)}`, { method: "DELETE" }));
+}
+
+/** Puts a waiting or failed entry back in line, in its place. */
+export function continueInQueue(id: string): Promise<QueueEntry> {
+  return post<QueueEntry>(`/api/queue/${encodeURIComponent(id)}/continue`);
 }
 
 const runPath = (run: string) => `/api/runs/${encodeURIComponent(run)}`;

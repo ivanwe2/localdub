@@ -112,6 +112,21 @@ case "$(basename "$2")" in
     echo '{"event": "stage", "stage": "prep", "status": "done", "seconds": 1.0}'
     echo '{"event": "result", "status": "done", "exit_code": 0, "run": "slow-run"}'
     exit 0 ;;
+  yt-abc123-*)
+    # a video the fake yt-dlp made: the run's name is the argument after --name
+    name=''
+    prev=''
+    for arg in "$@"; do
+      if [ "$prev" = "--name" ]; then name=$arg; fi
+      prev=$arg
+    done
+    echo "{\"event\": \"start\", \"command\": \"run\", \"run\": \"$name\", \"channel\": \"c\", \"dir\": \"/tmp/runs/$name\", \"stages\": [\"prep\", \"mix\"], \"done\": []}"
+    echo '{"event": "stage", "stage": "prep", "status": "started"}'
+    echo '{"event": "stage", "stage": "prep", "status": "done", "seconds": 0.5}'
+    echo '{"event": "stage", "stage": "mix", "status": "started"}'
+    echo '{"event": "stage", "stage": "mix", "status": "done", "seconds": 4.0}'
+    echo "{\"event\": \"result\", \"status\": \"done\", \"exit_code\": 0, \"run\": \"$name\"}"
+    exit 0 ;;
   *)
     echo "fake-localdub: no story for run '$2'" >&2
     exit 9 ;;

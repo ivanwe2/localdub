@@ -52,3 +52,43 @@ def test_the_command_line_guide_covers_every_command():
 
     for command in COMMANDS:
         assert f"localdub {command}" in text, command
+
+
+QUEUE_ROUTES = [
+    "GET /api/queue",
+    "POST /api/queue",
+    "PUT /api/queue/order",
+    "DELETE /api/queue/<id>",
+    "POST /api/queue/<id>/continue",
+]
+
+
+def test_the_guides_name_every_queue_route_and_state():
+    for path in [ROOT / "src" / "localdub" / "guide.md", ROOT / "README.md"]:
+        text = path.read_text(encoding="utf-8")
+        for route in QUEUE_ROUTES:
+            assert f"`{route}`" in text, (path.name, route)
+        for state in ["queued", "waiting"]:
+            assert f"`{state}`" in text, (path.name, state)
+
+    cli = (ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
+    # the add-entry route on its own: `POST /api/queue` is a substring of the continue route
+    assert "`POST /api/queue`" in cli, "POST /api/queue"
+    assert "`POST /api/queue/<id>/continue`" in cli, "POST /api/queue/<id>/continue"
+    assert "no_review" in cli
+
+
+def test_the_queue_guide_requires_picking_shorts_before_continuing():
+    text = (ROOT / "src" / "localdub" / "guide.md").read_text(encoding="utf-8")
+    queue = text.split("## The queue", 1)[1].split("## Events", 1)[0]
+
+    sentences = re.split(r"(?<=[.!?])\s+", queue)
+    shorts = [sentence for sentence in sentences if "`shorts`" in sentence and "[x]" in sentence]
+    assert shorts, (
+        "a Shorts wait also needs at least one candidate ticked `[x]`, "
+        "not just `status: approved`, before POST /api/queue/<id>/continue"
+    )
+    for sentence in shorts:
+        assert "status: approved" in sentence, (
+            "the guide must say a Shorts wait needs both a `[x]` pick and `status: approved`"
+        )

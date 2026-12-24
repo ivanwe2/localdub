@@ -8,12 +8,13 @@ import Header from "./components/Header";
 import ModelsScreen from "./components/ModelsScreen";
 import NewRun from "./components/NewRun";
 import OnAir from "./components/OnAir";
+import QueuePanel from "./components/QueuePanel";
 import ReviewScreen from "./components/ReviewScreen";
 import RunList from "./components/RunList";
 import ShortsScreen from "./components/ShortsScreen";
 import VoiceScreen from "./components/VoiceScreen";
 import WaveField, { type WaveMode } from "./components/WaveField";
-import { useChannels, useJob, useNotices, useRoute, useRuns, useStatus, useTheme } from "./hooks";
+import { useChannels, useJob, useNotices, useQueue, useRoute, useRuns, useStatus, useTheme } from "./hooks";
 
 export default function App() {
   const job = useJob();
@@ -23,6 +24,7 @@ export default function App() {
   const route = useRoute();
   const [theme, toggleTheme] = useTheme();
   const notices = useNotices(job);
+  const queue = useQueue();
   const [focus, setFocus] = useState<string | null>(null);
   const busy = job?.state === "running";
 
@@ -55,6 +57,7 @@ export default function App() {
                   channels={channels}
                   busy={busy}
                   onChange={onChange}
+                  queue={queue}
                   backToAir={busy && job && shown !== job.run ? () => setFocus(null) : undefined}
                 />
               ) : (
@@ -78,6 +81,7 @@ export default function App() {
                   <Machines status={status} />
                 </div>
               </div>
+              <QueuePanel entries={queue} onChange={onChange} />
               <RunList
                 runs={runs}
                 error={error}
@@ -87,14 +91,15 @@ export default function App() {
                 onFocus={setFocus}
                 busy={busy}
                 onChange={onChange}
+                queue={queue}
               />
             </>
           )}
           {route.page === "new" && <NewRun busy={busy} channels={channels} onStarted={onChange} />}
           {route.page === "models" && <ModelsScreen busy={busy} />}
-          {route.page === "review" && <ReviewScreen name={route.run} runs={runs} channels={channels} busy={busy} onChange={onChange} />}
+          {route.page === "review" && <ReviewScreen name={route.run} runs={runs} channels={channels} busy={busy} onChange={onChange} queue={queue} />}
           {route.page === "voices" && <VoiceScreen name={route.run} runs={runs} busy={busy} onChange={onChange} />}
-          {route.page === "shorts" && <ShortsScreen name={route.run} runs={runs} channels={channels} busy={busy} onChange={onChange} />}
+          {route.page === "shorts" && <ShortsScreen name={route.run} runs={runs} channels={channels} busy={busy} onChange={onChange} queue={queue} />}
         </main>
       </div>
     </>

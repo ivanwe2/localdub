@@ -57,6 +57,8 @@ pub struct Download {
     /// The finished video, to start a run with.
     pub video: Option<Video>,
     pub error: Option<String>,
+    /// The queue entry that started this download, if the queue did.
+    pub queue_entry: Option<String>,
     /// yt-dlp's latest warnings and errors, oldest first.
     pub log: Vec<String>,
     /// The video's id on its site, and the file yt-dlp says it made (they find the video).
@@ -135,10 +137,19 @@ impl Download {
             eta_s: None,
             video: None,
             error: None,
+            queue_entry: None,
             log: Vec::new(),
             id: None,
             file: None,
             part_file: None,
+        }
+    }
+
+    /// A download the queue started for one of its entries.
+    pub fn for_queue(url: &str, entry: &str) -> Download {
+        Download {
+            queue_entry: Some(entry.to_string()),
+            ..Download::new(url)
         }
     }
 

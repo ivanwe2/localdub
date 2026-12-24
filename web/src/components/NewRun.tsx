@@ -4,6 +4,7 @@
 import { type DragEvent, type FormEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 
 import {
+  addToQueue,
   type Channel,
   type Download,
   type Language,
@@ -22,6 +23,7 @@ import {
   findChannel,
   formatBytes,
   languageFields,
+  nameFromLink,
   nameFromTitle,
   partShare,
   suggestName,
@@ -65,13 +67,17 @@ export default function NewRun({ busy, channels, onStarted }: NewRunProps) {
   const [reviewsTouched, setReviewsTouched] = useState(false);
   const [shorts, setShorts] = useState(0);
   const [sending, setSending] = useState(false);
+  const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [added, setAdded] = useState<string | null>(null);
+  const [url, setUrl] = useState("");
   const [languages, setLanguages] = useState<Language[] | null>(null);
   const [languagesError, setLanguagesError] = useState<string | null>(null);
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [speaker, setSpeaker] = useState("");
   const channelInput = useRef<HTMLInputElement>(null);
+  const form = useRef<HTMLFormElement>(null);
 
   const refreshVideos = useCallback(() => {
     listVideos()
@@ -106,6 +112,11 @@ export default function NewRun({ busy, channels, onStarted }: NewRunProps) {
     if (!nameEdited) setName((title && nameFromTitle(title)) || suggestName(path));
   }
 
+  // while the name isn't typed, a typed link names the run as it is typed
+  useEffect(() => {
+    if (!nameEdited && source === "link" && url.trim()) setName(nameFromLink(url.trim()));
+  }, [nameEdited, source, url]);
+
   const downloaded = useCallback(
     (d: Download) => {
       refreshVideos();
@@ -138,20 +149,24 @@ export default function NewRun({ busy, channels, onStarted }: NewRunProps) {
     if (file) void uploadFile(file);
   }
 
+  /** The fields both buttons send, apart from the video or link and the name. */
+  function sharedFields() {
+    return {
+      channel: channel.trim(),
+      no_review: !reviews,
+      shorts,
+      shorts_only: shortsOnly,
+      ...languageFields(channel, channels, from, to, speaker, shortsOnly),
+    };
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError(null);
+    setAdded(null);
     setSending(true);
     try {
-      await startRun({
-        video: video.trim(),
-        channel: channel.trim(),
-        name: name.trim(),
-        no_review: !reviews,
-        shorts,
-        shorts_only: shortsOnly,
-        ...languageFields(channel, channels, from, to, speaker, shortsOnly),
-      });
+      await startRun({ video: video.trim(), name: name.trim(), ...sharedFields() });
       remember("localdub.channel", channel.trim());
       onStarted();
       go({ page: "studio" });
@@ -162,7 +177,36 @@ export default function NewRun({ busy, channels, onStarted }: NewRunProps) {
     }
   }
 
+  /** Adds the typed link on the link tab (as `url`), or the chosen video, to the end of the queue. */
+  async function add() {
+    if (!form.current?.reportValidity()) return; // the form's own checks, as "Start the run" has
+    const link = source === "link" ? url.trim() : "";
+    const runName = name.trim() || (link ? nameFromLink(link) : "");
+    if (!runName) {
+      setError("Give the run a name");
+      return;
+    }
+    setError(null);
+    setAdded(null);
+    setAdding(true);
+    try {
+      const entry = link
+        ? await addToQueue({ url: link, name: runName, ...sharedFields() })
+        : await addToQueue({ video: video.trim(), name: runName, ...sharedFields() });
+      setVideo("");
+      setUrl("");
+      setName("");
+      setNameEdited(false);
+      setAdded(entry.name || runName);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setAdding(false);
+    }
+  }
+
   const uploading = upload !== null;
+  const canAdd = source === "link" && !video.trim() ? url.trim() !== "" : video.trim() !== "";
   const chosen = videos.find((v) => v.path === video);
   const tabs: [Source, string][] = [
     ["upload", "Upload"],
@@ -182,7 +226,7 @@ export default function NewRun({ busy, channels, onStarted }: NewRunProps) {
         </div>
       </div>
       <div className="columns">
-        <form className="main stack" style={{ gap: 24 }} onSubmit={submit} aria-label="New run">
+        <form ref={form} className="main stack" style={{ gap: 24 }} onSubmit={submit} aria-label="New run">
           <section className="panel">
             <div className="step">
               <span className="n">01</span>
@@ -236,7 +280,7 @@ export default function NewRun({ busy, channels, onStarted }: NewRunProps) {
                 )}
               </div>
             )}
-            {source === "link" && <DownloadBox onDone={downloaded} />}
+            {source === "link" && <DownloadBox url={url} setUrl={setUrl} onDone={downloaded} />}
             {source === "path" && (
               <div className="row" style={{ marginTop: 18 }}>
                 <label className="field">
@@ -410,11 +454,19 @@ export default function NewRun({ busy, channels, onStarted }: NewRunProps) {
           </section>
 
           <ErrorText error={error} />
+          {added && (
+            <p className="small muted" role="status">
+              Added <span className="mono">{added}</span> to the queue.
+            </p>
+          )}
           <div className="row">
-            <button type="submit" className="btn primary" style={{ minWidth: 180, minHeight: 44 }} disabled={sending || busy || uploading || !video.trim()}>
+            <button type="submit" className="btn primary" style={{ minWidth: 180, minHeight: 44 }} disabled={sending || adding || busy || uploading || !video.trim()}>
               {busy ? "A run is on air…" : sending ? "Starting…" : "Start the run"}
             </button>
-            <span className="small muted">One run at a time on the GPUs; a download can run beside it.</span>
+            <button type="button" className="btn" style={{ minWidth: 180, minHeight: 44 }} disabled={sending || adding || uploading || !canAdd} onClick={() => void add()}>
+              {adding ? "Adding…" : "Add to the queue"}
+            </button>
+            <span className="small muted">The queue runs them one after another; a run that needs a review steps aside.</span>
           </div>
         </form>
 
@@ -441,10 +493,6 @@ export default function NewRun({ busy, channels, onStarted }: NewRunProps) {
   );
 }
 
-/**
- * Downloading a video from a link with yt-dlp on the server, live. When a download this page saw
- * going is done, `onDone` gets it.
- */
 /** The dub language: the ones the voice model speaks, except the video's own. */
 function DubField({ languages, source, to, setTo }: { languages: Language[] | null; source: string; to: string; setTo: (code: string) => void }) {
   return (
@@ -478,19 +526,32 @@ function SpeakerField({ speaker, setSpeaker }: { speaker: string; setSpeaker: (s
   );
 }
 
-function DownloadBox({ onDone }: { onDone: (download: Download) => void }) {
+/**
+ * Downloading a video from a link with yt-dlp on the server, live. When a download this page saw
+ * going is done, `onDone` gets it. A download the queue started is the queue's: it only says so.
+ */
+function DownloadBox({
+  url,
+  setUrl,
+  onDone,
+}: {
+  url: string;
+  setUrl: (url: string) => void;
+  onDone: (download: Download) => void;
+}) {
   const download = useDownload();
-  const [url, setUrl] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const seen = useRef<Download["state"] | undefined>(undefined);
 
   useEffect(() => {
-    if (seen.current === "downloading" && download?.state === "done") onDone(download);
+    if (seen.current === "downloading" && download?.state === "done" && !download.queue_entry) onDone(download);
     seen.current = download?.state;
   }, [download, onDone]);
 
-  const going = download?.state === "downloading";
+  const queued = download?.queue_entry != null; // the queue started this download
+  const going = download?.state === "downloading" && !queued; // this page's own download
+  const queueGoing = download?.state === "downloading" && queued;
   async function start() {
     if (!url.trim() || going) return;
     setError(null);
@@ -534,6 +595,11 @@ function DownloadBox({ onDone }: { onDone: (download: Download) => void }) {
         YouTube and the other sites yt-dlp knows, up to 1080p. Only videos you have the rights to dub.
       </p>
       <ErrorText error={error} />
+      {queueGoing && (
+        <p className="small muted" style={{ margin: "12px 0 0" }}>
+          The queue is downloading <span className="mono">{download.title ?? download.url}</span>
+        </p>
+      )}
       {going && (
         <div className="download-card" aria-live="polite">
           <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
@@ -552,12 +618,12 @@ function DownloadBox({ onDone }: { onDone: (download: Download) => void }) {
           </p>
         </div>
       )}
-      {download?.state === "done" && download.video && (
+      {download?.state === "done" && download.video && !queued && (
         <p className="small muted" style={{ margin: "12px 0 0" }}>
           Downloaded: <span className="mono">{download.video.name}</span>
         </p>
       )}
-      {download?.state === "failed" && <p className="error">The download failed: {download.error}</p>}
+      {download?.state === "failed" && !queued && <p className="error">The download failed: {download.error}</p>}
     </div>
   );
 }

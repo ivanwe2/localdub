@@ -144,6 +144,16 @@ localdub run talk --redo translate      # throw away translate and everything af
 
 The error says which stage stopped and why. Fix the cause and continue.
 
+### Several videos overnight: the queue
+
+In the page, *Add to the queue* takes videos or links, each with its channel and options. The queue
+runs them one after another on the GPUs; a run that stops for a review steps aside and the next one
+starts. In the morning the reviews wait in the queue: approve one and continue it, and the queue goes
+on with that run when the GPUs are free. With `no_review` a run skips the reviews, but a Shorts-only
+entry with no number of Shorts still waits for you to pick them; give it `shorts: N` with N above 0
+(the default, `shorts: 0`, still stops for the pick) to go straight through. For scripts, the server's API adds an entry with `POST /api/queue` and continues a waiting
+one with `POST /api/queue/<id>/continue`. `localdub run` itself still does one run.
+
 ### Models: which one does what
 
 ```

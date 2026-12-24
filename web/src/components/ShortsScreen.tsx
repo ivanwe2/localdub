@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   type Channel,
+  continueInQueue,
   continueRun,
   fileUrl,
   getReview,
@@ -12,21 +13,22 @@ import {
   getWaveform,
   makeShorts,
   originalUrl,
+  type QueueEntry,
   type RunSummary,
   saveReview,
   type Segment,
   type Waveform,
 } from "../api";
-import { approve, candidates, toggleCandidate } from "../format";
+import { approve, canContinueInQueue, candidates, queueEntryFor, toggleCandidate } from "../format";
 import { go } from "../hooks";
 import { at, candidateSentences, parseWhen, peaksPath, rulerTicks, setCandidateSentences, timecode } from "../studio";
 import { ErrorText, message, PlayIcon, StopIcon } from "./common";
 
 type Lang = "dub" | "original";
 
-type ShortsScreenProps = { name: string | null; runs: RunSummary[]; channels: Channel[]; busy: boolean; onChange: () => void };
+type ShortsScreenProps = { name: string | null; runs: RunSummary[]; channels: Channel[]; busy: boolean; onChange: () => void; queue?: QueueEntry[] };
 
-export default function ShortsScreen({ name, runs, channels, busy, onChange }: ShortsScreenProps) {
+export default function ShortsScreen({ name, runs, channels, busy, onChange, queue = [] }: ShortsScreenProps) {
   const run = runs.find((r) => r.name === name) ?? null;
   const waitingLang = run?.waiting_for?.kind === "shorts" ? ((run.waiting_for.lang as Lang | null) ?? null) : null;
   const shortsOnly = run?.mode === "shorts"; // no dub: Shorts in the original only
@@ -97,7 +99,7 @@ export default function ShortsScreen({ name, runs, channels, busy, onChange }: S
         </div>
       </div>
       {lang === waitingLang ? (
-        <Picker key={`${run.name}-${lang}`} run={run} preview={lang === "original" ? (originalUrl(run) ?? dubUrl(run)) : dubUrl(run)} busy={busy} onChange={onChange} />
+        <Picker key={`${run.name}-${lang}`} run={run} preview={lang === "original" ? (originalUrl(run) ?? dubUrl(run)) : dubUrl(run)} busy={busy} onChange={onChange} queue={queue} />
       ) : (
         <section className="panel" style={{ marginTop: 24 }}>
           <div className="panel-head">
@@ -149,7 +151,7 @@ function dubUrl(run: RunSummary): string | null {
   return run.files.video ? fileUrl(run.name, run.files.video) : null;
 }
 
-function Picker({ run, preview, busy, onChange }: { run: RunSummary; preview: string | null; busy: boolean; onChange: () => void }) {
+function Picker({ run, preview, busy, onChange, queue }: { run: RunSummary; preview: string | null; busy: boolean; onChange: () => void; queue: QueueEntry[] }) {
   const [text, setText] = useState<string | null>(null);
   const [asText, setAsText] = useState(false);
   const [selected, setSelected] = useState(0);
@@ -208,13 +210,17 @@ function Picker({ run, preview, busy, onChange }: { run: RunSummary; preview: st
     setText(setCandidateSentences(text, c.line, first, last, segments));
   }
 
+  const entry = queueEntryFor(run.name, queue);
+  const inQueue = entry != null && canContinueInQueue(entry);
+
   async function render() {
     if (!text) return;
     setError(null);
     setWorking(true);
     try {
       await saveReview(run.name, approve(text));
-      await continueRun(run.name);
+      if (entry && inQueue) await continueInQueue(entry.id);
+      else await continueRun(run.name);
       onChange();
       go({ page: "studio" });
     } catch (e) {
@@ -392,9 +398,10 @@ function Picker({ run, preview, busy, onChange }: { run: RunSummary; preview: st
             ))}
           </div>
           <ErrorText error={error} />
-          <button type="button" className="btn go wide" style={{ marginTop: 18, minHeight: 44 }} disabled={working || busy || picked === 0} onClick={render}>
+          <button type="button" className="btn go wide" style={{ marginTop: 18, minHeight: 44 }} disabled={working || (busy && !inQueue) || picked === 0} onClick={render}>
             {picked === 1 ? "Render 1 Short" : `Render ${picked} Shorts`}
           </button>
+          {inQueue && <p className="small muted" style={{ margin: "10px 0 0" }}>The queue goes on with it when the GPUs are free.</p>}
           <button type="button" className="btn small" style={{ marginTop: 10 }} aria-pressed={asText} onClick={() => setAsText(!asText)}>
             {asText ? "Show as a list" : "Edit as text (titles, cuts)"}
           </button>
