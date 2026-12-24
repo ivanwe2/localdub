@@ -601,6 +601,11 @@ button.chip[aria-pressed="true"] {
   font-weight: 500;
 }
 
+/* one under another: the width a field asks for beside others would be its height here */
+.stack > .field {
+  flex: none;
+}
+
 .field > small,
 .hint {
   font-weight: 400;
