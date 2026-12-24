@@ -10,7 +10,8 @@ an hour and stops when a person (or you) has to decide something.
   rights to. If that's unclear, ask before starting.
 - One run at a time: the models share the GPUs. Don't start a second `localdub run` while one is
   going, and don't change models or settings while a run is going (`localdub models` changes apply
-  to the next run).
+  to the next run). For several videos, with the localdub server running, add them to its queue with
+  `POST /api/queue` instead of starting several `localdub run`; read it with `GET /api/queue`.
 - Never print, log or pass API keys on a command line: `localdub models --server NAME --key-stdin`
   reads the key from stdin.
 
@@ -31,6 +32,17 @@ an hour and stops when a person (or you) has to decide something.
      for `kind: voice`: `localdub voice NAME --pick N --json`).
    - `1` error: `result.error` says what (and `result.stage` where). Fix the cause, then
      `localdub run NAME --json` continues; finished stages are kept.
+
+## The queue
+
+With the localdub server running, queue several videos with `POST /api/queue` instead of starting
+several `localdub run`. Read the queue with `GET /api/queue`: `queued` entries run in order, one at a
+time. An entry `waiting` waits for a person; its `waiting_for` says what (`review1`, `review2` or
+`shorts`). For `review1` and `review2`, set that file's first line to `status: approved`. A `shorts`
+wait needs both: at least one candidate ticked `[x]` in the candidates file and its first line set to
+`status: approved`. Once the file is ready, continue the entry with `POST /api/queue/<id>/continue`;
+without both the run stops again. The queue also has `PUT /api/queue/order` to reorder it and
+`DELETE /api/queue/<id>` to take an entry out.
 
 ## Events (`--json`)
 

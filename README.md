@@ -435,14 +435,24 @@ The API:
 | `GET /api/runs/<run>/waveform` | how loud the speaker's voice and the music are along the video (600 steps, 0–100), for the timeline |
 | `GET /api/videos`, `PUT /api/videos/<file>` | the uploaded and downloaded videos; upload one (the body is the file) |
 | `POST /api/downloads` | download a video from a link with yt-dlp: `{"url": "https://…"}` (one at a time, beside a run) |
-| `GET /api/download`, `GET /api/download/events` | the current download (title, which part, bytes, speed, time left; the video when done), and live |
+| `GET /api/download`, `GET /api/download/events` | the current download (title, which part, bytes, speed, time left; the video when done; `queue_entry`: the queue entry that started it, or null), and live |
+| `GET /api/queue`, `GET /api/queue/events` | the queue in run order (`next_id`, `entries`), and live as Server-Sent Events |
+| `POST /api/queue` | add a video or a link to the queue: `video` or `url`, `channel`, `name`, optional `no_review`, `shorts`, `shorts_only`, `source`, `target`, `speaker` (201 with the entry; 409 a name already used, 503 a link without yt-dlp) |
+| `PUT /api/queue/order` | reorder the queue: `{"ids": ["q2", "q1"]}`, every entry's id once |
+| `DELETE /api/queue/<id>` | take an entry out (not while it is running or downloading); its run stays |
+| `POST /api/queue/<id>/continue` | go on with an entry that waits for a person or failed: back to `queued` |
 | `GET /api/job`, `GET /api/job/events` | the current run (with its latest model requests and log, start and stage times, stage timings, line-by-line progress), and live as Server-Sent Events |
 | `GET /api/status`, `GET /api/status/events` | the models llama-swap has running and each GPU's load, memory, temperature and power, live every 2 s |
 | `GET /files/<run>/<path>` | a run's files |
 | `GET /videos/<file>` | an uploaded or downloaded video (the page previews a Shorts-only run's original with it) |
 
-One run at a time (409 while one is going). The server only answers to its own host names and
-takes changes only from its own page (not from other sites open in the same browser).
+One run at a time on the GPUs. The queue runs several one after another: each entry is `queued`,
+`downloading`, `running`, `waiting`, `done` or `failed`; a run that needs a review steps aside as
+`waiting` until you continue it. `no_review` skips the reviews, but a Shorts-only entry with no
+number of Shorts still stops as `waiting` for its Shorts pick; give it `shorts: N` with N above 0
+(the default, `shorts: 0`, still stops for the pick) to go straight through. The queue is the file `~/dub/queue.json` and survives a restart. The server only answers to
+its own host names and takes changes only from its own page (not from other sites open in the same
+browser).
 
 ## Development
 
