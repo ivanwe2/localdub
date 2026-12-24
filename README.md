@@ -194,8 +194,8 @@ runs, uploaded videos, `settings.json` and saved keys live in the volume `locald
 this machine only, like the systemd service: reach it from elsewhere through an SSH tunnel. Model
 servers can also be set later on the *Models* screen (a llama-swap on the Docker host itself is
 `http://host.docker.internal:9876`, the default). The same screen turns on phone notifications
-(*Notifications on your phone*, below the models); a protected ntfy topic's token goes in `NTFY_TOKEN`
-(see `compose.yaml`).
+(*Notifications on your phone*, below the models); a protected ntfy topic's token goes in `NTFY_TOKEN`,
+and your own ntfy server's address in `NTFY_TOKEN_SERVER` (see `compose.yaml`).
 
 **Guides.** The command line step by step, every file you edit and what to do when something goes
 wrong: [docs/cli.md](docs/cli.md). For AI agents: `localdub guide` prints the whole loop (commands,
@@ -378,7 +378,8 @@ through the tunnel). For your phone, even with the page closed, the engine can p
 [ntfy](https://ntfy.sh): set it on the page (*Models*, then *Notifications on your phone*), or in
 `~/dub/settings.json` as `"notify": {"ntfy": "https://ntfy.sh/<a topic only you know>"}` (optionally
 `"page_url": "http://localhost:8080"` to open the run from the message; `$NTFY_TOKEN` for a protected
-topic, sent to whichever ntfy server the address names), subscribe to the topic in the ntfy app, and
+topic: it's sent only to `https://ntfy.sh`, or to your own ntfy server when `$NTFY_TOKEN_SERVER` names it,
+whatever the topic's address says), subscribe to the topic in the ntfy app, and
 try it with *Send a test* on the page or `localdub check --notify`. It's sent after `run`, `shorts`,
 `voice` and `line` when they ran at least a minute (`notify.min_seconds`). An ntfy.sh topic is readable
 by anyone who knows its name, and a message holds the run's name (and an error's first line): pick an

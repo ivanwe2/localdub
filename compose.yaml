@@ -18,7 +18,9 @@ services:
       LLAMA_API_KEY: ${LLAMA_API_KEY:-}
       # the names the browser uses to reach it (the server refuses others: DNS-rebinding guard)
       LOCALDUB_ALLOWED_HOSTS: localhost:${LOCALDUB_PORT:-8080},127.0.0.1:${LOCALDUB_PORT:-8080}
+      # a protected ntfy topic's token, and the server it's for (https://ntfy.sh when empty)
       NTFY_TOKEN: ${NTFY_TOKEN:-}
+      NTFY_TOKEN_SERVER: ${NTFY_TOKEN_SERVER:-}
     extra_hosts:
       - "host.docker.internal:host-gateway" # a model server on this same machine
     volumes:
