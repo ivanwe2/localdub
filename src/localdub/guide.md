@@ -44,6 +44,14 @@ wait needs both: at least one candidate ticked `[x]` in the candidates file and 
 without both the run stops again. The queue also has `PUT /api/queue/order` to reorder it and
 `DELETE /api/queue/<id>` to take an entry out.
 
+## Notifications
+
+A person turns on phone notifications on the page (*Models*, then *Notifications on your phone*); an
+agent does it through the API: `GET /api/notify` reads the ntfy topic and the page's address,
+`PUT /api/notify` sets them (`{"ntfy": "https://ntfy.sh/my-topic", "page_url": "http://localhost:8080"}`,
+an empty `ntfy` turns them off), and `POST /api/notify/test` sends a test message. The topic is the
+person's to give: never invent one.
+
 ## Events (`--json`)
 
 ```

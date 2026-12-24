@@ -62,6 +62,15 @@ QUEUE_ROUTES = [
     "POST /api/queue/<id>/continue",
 ]
 
+NOTIFY_ROUTES = ["GET /api/notify", "PUT /api/notify", "POST /api/notify/test"]
+
+
+def test_the_guides_name_every_notify_route():
+    for path in [ROOT / "src" / "localdub" / "guide.md", ROOT / "README.md"]:
+        text = path.read_text(encoding="utf-8")
+        for route in NOTIFY_ROUTES:
+            assert f"`{route}`" in text, (path.name, route)
+
 
 def test_the_guides_name_every_queue_route_and_state():
     for path in [ROOT / "src" / "localdub" / "guide.md", ROOT / "README.md"]:

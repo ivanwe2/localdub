@@ -69,3 +69,32 @@ def test_a_command_that_ends_sends_one_and_a_bad_address_only_logs(ntfy, tmp_pat
     (tmp_path / "settings.json").write_text(json.dumps({"notify": {"ntfy": "http://127.0.0.1:1/t", "min_seconds": 0}}))
     assert main(["shorts", "nothing-here"]) == 1  # ntfy unreachable: the command's own result stands
     assert "no notification sent" in capsys.readouterr().err
+
+
+def events_of(capsys):
+    """The JSON events a command printed on stdout, one per line."""
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
+def test_check_notify_reports_the_test_message_against_the_stand_in_ntfy(ntfy, tmp_path, monkeypatch, capsys):
+    from localdub import run as run_module
+
+    base, got = ntfy
+    monkeypatch.setenv("LOCALDUB_HOME", str(tmp_path))
+    monkeypatch.setattr(run_module, "check_models", lambda *a, **k: None)  # no model server is asked
+    (tmp_path / "settings.json").write_text(json.dumps(
+        {"notify": {"ntfy": f"{base}/t"}, "speaker": {"enabled": False}}))
+
+    run_module.main(["check", "--notify", "--json"])  # other checks may fail: the exit code is ignored
+    sent = [e for e in events_of(capsys) if e.get("event") == "check" and e["what"].startswith("notifications to ")]
+
+    assert len(sent) == 1 and sent[0]["what"] == f"notifications to {base}/t"
+    assert sent[0]["ok"] is True and sent[0]["hint"] == ""
+    assert got[-1]["topic"] == "t"
+
+    (tmp_path / "settings.json").write_text(json.dumps(
+        {"notify": {"ntfy": "http://127.0.0.1:1/t"}, "speaker": {"enabled": False}}))
+    run_module.main(["check", "--notify", "--json"])
+    failed = [e for e in events_of(capsys) if e.get("event") == "check" and e["what"].startswith("notifications to ")]
+
+    assert len(failed) == 1 and failed[0]["ok"] is False and failed[0]["hint"]
