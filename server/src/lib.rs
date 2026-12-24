@@ -8,6 +8,7 @@ pub mod download;
 pub mod events;
 pub mod job;
 pub mod models;
+pub mod notify;
 pub mod queue;
 pub mod runner;
 pub mod runs;
@@ -88,6 +89,10 @@ pub struct AppState {
     pub queue: Arc<watch::Sender<Queue>>,
     /// Held while a model is being tried (POST /api/models/test): one at a time.
     pub model_test: Arc<tokio::sync::Mutex<()>>,
+    /// Held while settings.json is changed (PUT /api/notify and the Models screen's commands).
+    pub settings: Arc<tokio::sync::Mutex<()>>,
+    /// Held while a test message is being sent (POST /api/notify/test): one at a time.
+    pub notify_test: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -112,6 +117,8 @@ impl AppState {
             download: Arc::new(watch::Sender::new(None)),
             queue: Arc::new(watch::Sender::new(queue)),
             model_test: Arc::new(tokio::sync::Mutex::new(())),
+            settings: Arc::new(tokio::sync::Mutex::new(())),
+            notify_test: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1045,6 +1052,7 @@ async fn engine_change(
     input: Option<String>,
     refused: StatusCode,
 ) -> Result<StatusCode, Failure> {
+    let _changing = state.settings.lock().await;
     let (code, events, log) = engine_command(state, args, input).await?;
     if code == 0 {
         Ok(StatusCode::NO_CONTENT)
@@ -1170,6 +1178,71 @@ async fn test_model(
     Ok(Json(serde_json::Value::Object(result)))
 }
 
+/// GET /api/notify: the ntfy topic and the page's address from settings.json, "" for one that
+/// isn't set.
+async fn get_notify(State(state): State<AppState>) -> Result<Json<notify::Notify>, Failure> {
+    notify::read(&state.home).map(Json).map_err(server_error)
+}
+
+/// PUT /api/notify: checks both addresses and saves them in settings.json, keeping every other
+/// key. A wrong address is refused (422) and nothing is saved.
+async fn put_notify(
+    State(state): State<AppState>,
+    Json(req): Json<notify::Notify>,
+) -> Result<Json<notify::Notify>, Failure> {
+    let unprocessable = |msg: String| (StatusCode::UNPROCESSABLE_ENTITY, msg);
+    let saved = notify::Notify {
+        ntfy: notify::check_ntfy(&req.ntfy).map_err(unprocessable)?,
+        page_url: notify::check_page_url(&req.page_url).map_err(unprocessable)?,
+    };
+    let _changing = state.settings.lock().await;
+    notify::save(&state.home, &saved).map_err(server_error)?;
+    Ok(Json(saved))
+}
+
+/// POST /api/notify/test: sends one test message with `check --notify` and says how it went. It
+/// tests what is saved, so it needs a topic; one at a time. `check` also looks at the rest of the
+/// setup, which takes several seconds and runs the small speaker model (on the CPU unless
+/// `speaker.device` says otherwise), but no model of the model server, so it's allowed while a
+/// run is on air: that's when a person wants to turn notifications on.
+async fn test_notify(State(state): State<AppState>) -> Result<Json<serde_json::Value>, Failure> {
+    let saved = notify::read(&state.home).map_err(server_error)?;
+    if saved.ntfy.is_empty() {
+        return Err((StatusCode::CONFLICT, "set a topic first".to_string()));
+    }
+    let Ok(_sending) = state.notify_test.try_lock() else {
+        return Err((StatusCode::CONFLICT, "a test is being sent already".into()));
+    };
+    let (code, events, log) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        engine_command(&state, vec!["check".into(), "--notify".into()], None),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "sending the test message took over 2 minutes".to_string(),
+        )
+    })??;
+    // `check` also checks other things and exits 1 when any of them fails: only the notification
+    // event says how the message went
+    let (ok, hint) = events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Check { what, ok, hint } if what.starts_with("notifications to ") => {
+                Some((ok, hint))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            server_error(format!(
+                "the engine said nothing about the test message (exit code {code}): {}",
+                log.join("\n")
+            ))
+        })?;
+    Ok(Json(serde_json::json!({"ok": ok, "detail": hint})))
+}
+
 /// GET /api/status: the models and GPUs right now (asked on the spot).
 async fn get_status(State(state): State<AppState>) -> Json<Status> {
     match &state.models {
@@ -1255,6 +1328,8 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/models/test", post(test_model))
         .route("/models/presets/{name}", post(apply_model_preset))
+        .route("/notify", get(get_notify).put(put_notify))
+        .route("/notify/test", post(test_notify))
         .route_service(
             "/models/test/voice.wav",
             ServeFile::new(state.home.join(".models-test").join("voice.wav")),
@@ -2962,5 +3037,241 @@ mod tests {
         assert_eq!(queue["entries"][1]["state"], "done", "{queue}");
         let (_, job) = get_json(app(state.clone()), "/api/job").await;
         assert_eq!(job["state"], "done", "{job}");
+    }
+
+    /// PUT `path` with a JSON body, through the whole app; returns the status and the body as JSON.
+    async fn put_json(app: Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let request = Request::put(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        send(app, request).await
+    }
+
+    #[tokio::test]
+    async fn get_notify_with_no_settings_file_gives_two_empty_strings() {
+        let home = tempfile::tempdir().unwrap();
+        let (status, notify) = get_json(app(test_state(home.path())), "/api/notify").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(notify, json!({"ntfy": "", "page_url": ""}));
+    }
+
+    #[tokio::test]
+    async fn put_notify_saves_the_checked_spelling_and_keeps_the_rest_in_order() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"translate_effort": "low", "notify": {"page_url": "http://localhost:8080", "min_seconds": 60, "ntfy": "https://ntfy.sh/old"}, "llm_url": "http://127.0.0.1:9876"}"#,
+        )
+        .unwrap();
+        let state = test_state(home.path());
+
+        let (status, saved) = put_json(
+            app(state.clone()),
+            "/api/notify",
+            json!({"ntfy": "  https://ntfy.sh/new/  ", "page_url": "http://localhost:8080/"}),
+        )
+        .await;
+        let (_, read_back) = get_json(app(state), "/api/notify").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            saved,
+            json!({"ntfy": "https://ntfy.sh/new", "page_url": "http://localhost:8080"})
+        );
+        assert_eq!(read_back, saved);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "{\n  \"translate_effort\": \"low\",\n  \"notify\": {\n    \"page_url\": \"http://localhost:8080\",\n    \"min_seconds\": 60,\n    \"ntfy\": \"https://ntfy.sh/new\"\n  },\n  \"llm_url\": \"http://127.0.0.1:9876\"\n}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_notify_with_a_wrong_address_is_refused_and_saves_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+
+        let (status, why) = send_body(
+            app(state.clone()),
+            "PUT",
+            "/api/notify",
+            json!({"ntfy": "my-topic", "page_url": "http://localhost:8080"}),
+        )
+        .await;
+        let (page_status, page_why) = send_body(
+            app(state),
+            "PUT",
+            "/api/notify",
+            json!({"ntfy": "https://ntfy.sh/my-topic", "page_url": "http://localhost:8080/#/models"}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(why.contains("https://"), "{why}");
+        assert_eq!(page_status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(page_why.contains("#"), "{page_why}");
+        assert!(!home.path().join("settings.json").exists());
+    }
+
+    #[tokio::test]
+    async fn put_notify_with_an_empty_topic_turns_notifications_off_and_keeps_the_page_address() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"notify": {"min_seconds": 120, "ntfy": "https://ntfy.sh/old", "page_url": "http://localhost:8080"}}"#,
+        )
+        .unwrap();
+        let state = test_state(home.path());
+
+        let (status, saved) = put_json(
+            app(state.clone()),
+            "/api/notify",
+            json!({"ntfy": "", "page_url": "http://localhost:8080"}),
+        )
+        .await;
+        let (_, read_back) = get_json(app(state), "/api/notify").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            saved,
+            json!({"ntfy": "", "page_url": "http://localhost:8080"})
+        );
+        assert_eq!(read_back, saved);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"min_seconds\": 120"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn put_notify_with_a_broken_settings_file_is_an_error_and_leaves_it_as_it_was() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("settings.json");
+        let broken = "{\"notify\": ";
+        std::fs::write(&path, broken).unwrap();
+        let state = test_state(home.path());
+
+        let (status, why) = send_body(
+            app(state.clone()),
+            "PUT",
+            "/api/notify",
+            json!({"ntfy": "https://ntfy.sh/my-topic", "page_url": ""}),
+        )
+        .await;
+        let (get_status, get_why) = get_text_from(
+            app(state),
+            Request::get("/api/notify").body(Body::empty()).unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(why.contains("settings.json"), "{why}");
+        assert_eq!(get_status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(get_why.contains("settings.json"), "{get_why}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    #[tokio::test]
+    async fn a_test_message_needs_a_topic() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+
+        let (status, why) = send_body(app(state), "POST", "/api/notify/test", json!(null)).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(why.contains("topic"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_test_message_is_sent_by_the_engine_and_its_exit_code_does_not_count() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        put_json(
+            app(state.clone()),
+            "/api/notify",
+            json!({"ntfy": "https://ntfy.sh/my-topic", "page_url": ""}),
+        )
+        .await;
+        // a run on air doesn't stop the test message: it uses no model of the model server
+        let (started, _) = post_json(
+            app(state.clone()),
+            "/api/runs",
+            start_body(&state, "slow-run"),
+        )
+        .await;
+
+        let (status, result) = post_json(app(state.clone()), "/api/notify/test", json!(null)).await;
+        job_when_settled(&state).await;
+
+        assert_eq!(started, StatusCode::ACCEPTED);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result, json!({"ok": true, "detail": ""}));
+    }
+
+    #[tokio::test]
+    async fn a_test_message_that_ntfy_refused_says_why() {
+        let home = tempfile::tempdir().unwrap();
+        let script = r#"echo '{"event": "check", "what": "notifications to https://ntfy.sh/my-topic", "ok": false, "hint": "ntfy answered HTTP 403"}'; exit 1"#;
+        let state = AppState::new(
+            home.path().to_path_buf(),
+            vec!["sh".into(), "-c".into(), script.into()],
+        );
+        put_json(
+            app(state.clone()),
+            "/api/notify",
+            json!({"ntfy": "https://ntfy.sh/my-topic", "page_url": ""}),
+        )
+        .await;
+
+        let (status, result) = post_json(app(state), "/api/notify/test", json!(null)).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            result,
+            json!({"ok": false, "detail": "ntfy answered HTTP 403"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_test_message_the_engine_said_nothing_about_is_an_error_with_its_messages() {
+        let home = tempfile::tempdir().unwrap();
+        let script = r#"echo '{"event": "check", "what": "ffmpeg", "ok": true}'; echo "no idea about ntfy" >&2; exit 1"#;
+        let state = AppState::new(
+            home.path().to_path_buf(),
+            vec!["sh".into(), "-c".into(), script.into()],
+        );
+        put_json(
+            app(state.clone()),
+            "/api/notify",
+            json!({"ntfy": "https://ntfy.sh/my-topic", "page_url": ""}),
+        )
+        .await;
+
+        let (status, why) = send_body(app(state), "POST", "/api/notify/test", json!(null)).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(why.contains("said nothing about"), "{why}");
+        assert!(why.contains("no idea about ntfy"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn only_one_test_message_is_sent_at_a_time() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        put_json(
+            app(state.clone()),
+            "/api/notify",
+            json!({"ntfy": "https://ntfy.sh/my-topic", "page_url": ""}),
+        )
+        .await;
+        let _sending = state.notify_test.lock().await;
+
+        let (status, why) =
+            send_body(app(state.clone()), "POST", "/api/notify/test", json!(null)).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(why.contains("already"), "{why}");
     }
 }

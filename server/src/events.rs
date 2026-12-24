@@ -51,6 +51,13 @@ pub enum Event {
     /// `localdub models --test TASK`: how trying a task went.
     #[serde(rename = "models_test")]
     ModelsTest(serde_json::Map<String, serde_json::Value>),
+    /// `localdub check`: one thing that was checked, whether it's fine, and a hint when it isn't.
+    Check {
+        what: String,
+        ok: bool,
+        #[serde(default)]
+        hint: String,
+    },
     /// How far a stage that works line by line is (translate, voice).
     Progress(Progress),
     #[serde(other)]
@@ -293,8 +300,31 @@ mod tests {
 
     #[test]
     fn other_events_are_recognised_but_not_used() {
-        let line = r#"{"event": "check", "what": "ffmpeg", "ok": true, "hint": ""}"#;
+        let line = r##"{"event": "guide", "text": "# localdub"}"##;
         assert_eq!(parse_line(line), Some(Event::Other));
+    }
+
+    #[test]
+    fn a_check_line_says_what_was_checked_and_whether_it_is_fine() {
+        let line = r#"{"event": "check", "what": "notifications to https://ntfy.sh/my-topic", "ok": false,
+                       "hint": "ntfy answered HTTP 403"}"#;
+        assert_eq!(
+            parse_line(line),
+            Some(Event::Check {
+                what: "notifications to https://ntfy.sh/my-topic".into(),
+                ok: false,
+                hint: "ntfy answered HTTP 403".into(),
+            })
+        );
+        let no_hint = r#"{"event": "check", "what": "ffmpeg", "ok": true}"#;
+        assert_eq!(
+            parse_line(no_hint),
+            Some(Event::Check {
+                what: "ffmpeg".into(),
+                ok: true,
+                hint: String::new(),
+            })
+        );
     }
 
     #[test]
