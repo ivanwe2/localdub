@@ -38,12 +38,13 @@ impl StartRequest {
     /// engine arguments and folder names, so: a name and channel can't reach outside their folder
     /// or pass for an engine option, and the video must be an existing file inside `home`.
     pub fn validate(&self, home: &Path) -> Result<(), String> {
-        if !is_safe_name(&self.name) {
-            return Err(format!("name {:?}: {NAME_RULE}", self.name));
-        }
-        if !is_safe_name(&self.channel) {
-            return Err(format!("channel {:?}: {NAME_RULE}", self.channel));
-        }
+        self.validate_settings(home)?;
+        self.validate_video(home)
+    }
+
+    /// The checks on the video: an existing file inside `home`, not something that reads as an
+    /// option.
+    pub fn validate_video(&self, home: &Path) -> Result<(), String> {
         let video = Path::new(&self.video);
         if self.video.starts_with('-') || !video.is_file() {
             return Err(format!("video {:?}: no such file", self.video));
@@ -54,6 +55,18 @@ impl StartRequest {
                 self.video,
                 home.display()
             ));
+        }
+        Ok(())
+    }
+
+    /// The checks on everything but the video: the name, the channel, the languages, the speaker,
+    /// and whether a new channel has the languages it needs.
+    pub fn validate_settings(&self, home: &Path) -> Result<(), String> {
+        if !is_safe_name(&self.name) {
+            return Err(format!("name {:?}: {NAME_RULE}", self.name));
+        }
+        if !is_safe_name(&self.channel) {
+            return Err(format!("channel {:?}: {NAME_RULE}", self.channel));
         }
         for (what, code) in [("video", &self.source), ("dub", &self.target)] {
             if let Some(code) = code

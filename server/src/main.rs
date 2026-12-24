@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use localdub_server::status::{ModelServer, keep_asking};
-use localdub_server::{AppState, allow_hosts, app, default_hosts};
+use localdub_server::{AppState, allow_hosts, app, default_hosts, run_queue};
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
@@ -80,6 +80,7 @@ async fn main() -> std::io::Result<()> {
         ));
         state = state.with_models(server);
     }
+    tokio::spawn(run_queue(state.clone()));
     let app = allow_hosts(app(state), hosts);
     axum::serve(listener, app).await?;
     Ok(())

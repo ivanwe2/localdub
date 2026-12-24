@@ -8,6 +8,7 @@ pub mod download;
 pub mod events;
 pub mod job;
 pub mod models;
+pub mod queue;
 pub mod runner;
 pub mod runs;
 pub mod start;
@@ -25,9 +26,9 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::response::sse::{self, KeepAlive, Sse};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tokio_stream::wrappers::WatchStream;
@@ -38,6 +39,7 @@ use crate::channels::Channel;
 use crate::download::{Download, DownloadRequest, DownloadState};
 use crate::events::{Event, Language};
 use crate::job::{Job, JobState};
+use crate::queue::{AddRequest, Entry, EntryState, Queue, QueueError};
 use crate::runs::{RunSummary, Waiting};
 use crate::start::{LineRequest, ShortsLang, ShortsRequest, StartRequest};
 use crate::status::{ModelServer, Status};
@@ -81,12 +83,23 @@ pub struct AppState {
     pub ytdlp: Option<Arc<Vec<String>>>,
     /// The current (or last) download, beside the job: a download needs no GPU.
     pub download: Arc<watch::Sender<Option<Download>>>,
+    /// The queue: videos and links waiting to be dubbed, one after another. Every change is saved
+    /// to `<home>/queue.json`; the page follows it live (GET /api/queue/events).
+    pub queue: Arc<watch::Sender<Queue>>,
     /// Held while a model is being tried (POST /api/models/test): one at a time.
     pub model_test: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
     pub fn new(home: PathBuf, engine: Vec<String>) -> AppState {
+        let mut queue = queue::load(&home);
+        let before = queue.clone();
+        queue.after_restart();
+        if queue != before
+            && let Err(e) = queue::save(&home, &queue)
+        {
+            eprintln!("warning: could not save the queue: {e}");
+        }
         AppState {
             home,
             engine: Arc::new(engine),
@@ -97,6 +110,7 @@ impl AppState {
             client: reqwest::Client::new(),
             ytdlp: None,
             download: Arc::new(watch::Sender::new(None)),
+            queue: Arc::new(watch::Sender::new(queue)),
             model_test: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -155,13 +169,22 @@ fn launch_with_input(
 
     // Check and claim in one step, inside the channel's lock, so two requests can't both start.
     let mut busy_with = None;
+    let mut started_ms = 0;
     state.job.send_if_modified(|current| match current {
         Some(job) if job.state == JobState::Running => {
             busy_with = Some(job.run.clone());
             false // nothing changed, nobody is told
         }
         _ => {
-            *current = Some(Job::new(run));
+            let mut job = Job::new(run);
+            // a job's start tells it apart from the one before: never the same millisecond twice
+            if let Some(prev) = current.as_ref()
+                && job.started_ms <= prev.started_ms
+            {
+                job.started_ms = prev.started_ms + 1;
+            }
+            started_ms = job.started_ms;
+            *current = Some(job);
             true
         }
     });
@@ -170,7 +193,8 @@ fn launch_with_input(
         return Err((StatusCode::CONFLICT, msg));
     }
 
-    // The background task gets its own copies: it outlives this request.
+    // The background task gets its own copies: it outlives this request. It only touches the slot
+    // while the job there is still its own: the next job may have taken the slot already.
     let program = program.clone();
     let mut all_args = before.to_vec();
     all_args.extend(args);
@@ -182,14 +206,14 @@ fn launch_with_input(
             input,
             |event| {
                 job.send_modify(|current| {
-                    if let Some(job) = current {
+                    if let Some(job) = current.as_mut().filter(|j| j.started_ms == started_ms) {
                         job.apply(event);
                     }
                 })
             },
             |line| {
                 job.send_modify(|current| {
-                    if let Some(job) = current {
+                    if let Some(job) = current.as_mut().filter(|j| j.started_ms == started_ms) {
                         job.log_line(line);
                     }
                 })
@@ -197,7 +221,7 @@ fn launch_with_input(
         )
         .await;
         job.send_modify(|current| {
-            if let Some(job) = current {
+            if let Some(job) = current.as_mut().filter(|j| j.started_ms == started_ms) {
                 match outcome {
                     Ok(code) => job.finish(code),
                     Err(e) => job.fail(format!("could not start the engine ({program}): {e}")),
@@ -227,13 +251,24 @@ async fn get_runs(State(state): State<AppState>) -> Result<Json<Vec<RunSummary>>
     Ok(Json(list))
 }
 
-/// POST /api/runs: starts a new run (202 Accepted, with the job).
+/// POST /api/runs: starts a new run (202 Accepted, with the job). A name that is an entry of the
+/// queue and isn't done is refused (409): the queue will run it.
 async fn start_run(
     State(state): State<AppState>,
     Json(req): Json<StartRequest>,
 ) -> Result<(StatusCode, Json<Job>), Failure> {
     req.validate(&state.home)
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let queued = state
+        .queue
+        .borrow()
+        .entries
+        .iter()
+        .any(|e| e.name == req.name && e.state != EntryState::Done);
+    if queued {
+        let msg = format!("'{}' is in the queue; let the queue run it", req.name);
+        return Err((StatusCode::CONFLICT, msg));
+    }
     let job = launch(&state, &req.name, start::engine_args(&req))?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
@@ -245,23 +280,42 @@ async fn continue_run(
     UrlPath(name): UrlPath<String>,
 ) -> Result<(StatusCode, Json<Job>), Failure> {
     let run = find_run(&state, &name).await?;
-    let args = match &run.waiting_for {
+    // a queued entry that isn't done is the queue's to continue, not this route's
+    let queued_id = state
+        .queue
+        .borrow()
+        .entries
+        .iter()
+        .find(|e| e.name == name && e.state != EntryState::Done)
+        .map(|e| e.id.clone());
+    if let Some(id) = queued_id {
+        let msg =
+            format!("'{name}' is in the queue: continue it there (POST /api/queue/{id}/continue)");
+        return Err((StatusCode::CONFLICT, msg));
+    }
+    let args = continue_command(&name, &run)?;
+    Ok((StatusCode::ACCEPTED, Json(launch(&state, &name, args)?)))
+}
+
+/// The engine's arguments for continuing the run `run`: `run <name>`, or for Shorts waiting for a
+/// pick `shorts <name> --lang <lang>`. 409 if the run waits for nothing (or for a voice pick).
+fn continue_command(name: &str, run: &RunSummary) -> Result<Vec<String>, Failure> {
+    match &run.waiting_for {
         Some(Waiting {
             kind,
             lang: Some(lang),
             ..
-        }) if kind == "shorts" => start::shorts_args(&name, lang),
+        }) if kind == "shorts" => Ok(start::shorts_args(name, lang)),
         Some(Waiting { kind, .. }) if kind == "voice" && run.finished => {
             let msg = format!("'{name}' waits for a voice to be picked, not to be continued");
-            return Err((StatusCode::CONFLICT, msg));
+            Err((StatusCode::CONFLICT, msg))
         }
-        _ if !run.finished => start::continue_args(&name),
+        _ if !run.finished => Ok(start::continue_args(name)),
         _ => {
             let msg = format!("'{name}' is finished and waits for nothing");
-            return Err((StatusCode::CONFLICT, msg));
+            Err((StatusCode::CONFLICT, msg))
         }
-    };
-    Ok((StatusCode::ACCEPTED, Json(launch(&state, &name, args)?)))
+    }
 }
 
 /// POST /api/runs/{name}/shorts `{"lang": "dub"}`: proposes Shorts for a finished run (a Shorts-only
@@ -464,11 +518,23 @@ async fn start_download(
     State(state): State<AppState>,
     Json(req): Json<DownloadRequest>,
 ) -> Result<(StatusCode, Json<Download>), Failure> {
+    let download = begin_download(&state, &req.url, None).await?;
+    Ok((StatusCode::ACCEPTED, Json(download)))
+}
+
+/// Claims the download slot for `url` and starts yt-dlp in the background, returning the new
+/// download at once. One download at a time: while one is going, 409 Conflict. 503 if downloads
+/// aren't set up. With `queue_entry`, the download is the queue's for that entry.
+async fn begin_download(
+    state: &AppState,
+    url: &str,
+    queue_entry: Option<String>,
+) -> Result<Download, Failure> {
     let Some((program, before)) = state.ytdlp.as_deref().and_then(|c| c.split_first()) else {
         let msg = "downloads aren't set up here (LOCALDUB_YTDLP)".to_string();
         return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
     };
-    download::check_url(&req.url).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    download::check_url(url).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let dir = state.videos();
     tokio::fs::create_dir_all(&dir)
         .await
@@ -482,7 +548,10 @@ async fn start_download(
             false
         }
         _ => {
-            *current = Some(Download::new(&req.url));
+            *current = Some(match &queue_entry {
+                Some(entry) => Download::for_queue(url, entry),
+                None => Download::new(url),
+            });
             true
         }
     });
@@ -493,7 +562,7 @@ async fn start_download(
 
     let program = program.clone();
     let mut args = before.to_vec();
-    args.extend(download::args(&dir, &req.url));
+    args.extend(download::args(&dir, url));
     let slot = state.download.clone();
     tokio::spawn(async move {
         let update = |change: &mut dyn FnMut(&mut Download)| {
@@ -528,10 +597,7 @@ async fn start_download(
     });
 
     let download = state.download.borrow().clone();
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(download.expect("the download was set above")),
-    ))
+    Ok(download.expect("the download was set above"))
 }
 
 /// GET /api/download: the current (or last) download; null if there was none since the start.
@@ -546,6 +612,292 @@ async fn download_events(
     let updates = WatchStream::new(state.download.subscribe())
         .map(|download| sse::Event::default().json_data(download));
     Sse::new(updates).keep_alive(KeepAlive::default())
+}
+
+/// Changes the queue inside the watch channel's lock and saves it to `<home>/queue.json` there, so
+/// saves never overlap. A failed save only prints a warning: the change stays in memory.
+fn change_queue<R>(state: &AppState, f: impl FnOnce(&mut Queue) -> R) -> R {
+    let mut result = None;
+    state.queue.send_if_modified(|queue| {
+        let before = queue.clone();
+        let r = f(queue);
+        let changed = *queue != before;
+        if changed && let Err(e) = queue::save(&state.home, queue) {
+            eprintln!("warning: could not save the queue: {e}");
+        }
+        result = Some(r);
+        changed
+    });
+    result.expect("the closure ran")
+}
+
+/// Runs the queue: starts the next entry's download or run whenever the slots are free, and follows
+/// the job and the download it started. It never ends.
+pub async fn run_queue(state: AppState) {
+    // Subscribe once, before the loop: a change during a pass wakes the next wait at once.
+    let mut job_changes = state.job.subscribe();
+    let mut download_changes = state.download.subscribe();
+    let mut queue_changes = state.queue.subscribe();
+    loop {
+        // (a) follow the job the queue started, if any
+        let job = state.job.borrow().clone();
+        change_queue(&state, |queue| queue.follow_job(job.as_ref()));
+
+        // (b) follow the download the queue started, if any
+        let download = state.download.borrow().clone();
+        change_queue(&state, |queue| queue.follow_download(download.as_ref()));
+
+        // (c) start the next link's download, beside the run on air
+        let downloading = state
+            .download
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.state == DownloadState::Downloading);
+        if state.ytdlp.is_some() && !downloading {
+            let next = state.queue.borrow().next_download().cloned();
+            if let Some(entry) = next {
+                let url = entry.url.clone().unwrap_or_default();
+                match begin_download(&state, &url, Some(entry.id.clone())).await {
+                    Ok(_) => {
+                        // at once, with no await in between: the download is ours
+                        change_queue(&state, |queue| {
+                            let _ = queue.mark_downloading(&entry.id);
+                        });
+                    }
+                    Err((StatusCode::CONFLICT, _)) => {
+                        // the page's download has the slot; its end wakes the queue
+                    }
+                    Err((_, msg)) => {
+                        change_queue(&state, |queue| {
+                            let _ = queue.mark_failed(&entry.id, msg);
+                        });
+                    }
+                }
+            }
+        }
+
+        // (d) start the next entry's run, when no job is on air
+        let running = state
+            .job
+            .borrow()
+            .as_ref()
+            .is_some_and(|job| job.state == JobState::Running);
+        if !running {
+            let next = state.queue.borrow().next_run().cloned();
+            if let Some(entry) = next {
+                start_entry(&state, &entry).await;
+            }
+        }
+
+        // (e) wait for the next change of the job, the download or the queue
+        tokio::select! {
+            _ = job_changes.changed() => {}
+            _ = download_changes.changed() => {}
+            _ = queue_changes.changed() => {}
+        }
+    }
+}
+
+/// Starts the run for one queued entry: a new run when it has no run on disk yet, else continues
+/// the run where it stopped. Marks the entry running, done or failed as it goes.
+async fn start_entry(state: &AppState, entry: &Entry) {
+    let name = entry.name.clone();
+    let args = match runs::read_run(&state.home, &name).await {
+        Err(e) => {
+            change_queue(state, |queue| {
+                let _ = queue.mark_failed(&entry.id, e.to_string());
+            });
+            return;
+        }
+        Ok(None) => {
+            let Some(req) = entry.start_request() else {
+                return; // no video yet: the queue looks at it again when it has one
+            };
+            if let Err(e) = req.validate(&state.home) {
+                change_queue(state, |queue| {
+                    let _ = queue.mark_failed(&entry.id, e);
+                });
+                return;
+            }
+            start::engine_args(&req)
+        }
+        Ok(Some(run)) if entry.finished_with(&run) => {
+            change_queue(state, |queue| {
+                let _ = queue.mark_done(&entry.id);
+            });
+            return;
+        }
+        Ok(Some(run)) if run.finished && run.waiting_for.is_none() => {
+            // a dub still missing its requested Shorts: `run <name> --shorts N` makes them
+            let mut args = start::continue_args(&name);
+            args.extend(entry.run_flags());
+            args
+        }
+        Ok(Some(run)) => {
+            let mut args = match continue_command(&name, &run) {
+                Ok(args) => args,
+                Err((_, msg)) => {
+                    change_queue(state, |queue| {
+                        let _ = queue.mark_failed(&entry.id, msg);
+                    });
+                    return;
+                }
+            };
+            // the engine reads its options on every call and doesn't keep them: a continuation of
+            // the dub carries the entry's own --no-review and --shorts N (a `shorts` command picks
+            // its language itself)
+            if args.first().map(String::as_str) == Some("run") {
+                args.extend(entry.run_flags());
+            }
+            args
+        }
+    };
+    // the queue may have changed while read_run was pending: only launch if this entry is still
+    // the one queued
+    let still_queued = state.queue.borrow().get(&entry.id).is_some_and(|e| {
+        e.state == EntryState::Queued && e.name == entry.name && e.video == entry.video
+    });
+    if !still_queued {
+        return;
+    }
+    match launch(state, &name, args) {
+        Ok(job) => {
+            // at once, with no await in between: the job is ours
+            change_queue(state, |queue| {
+                let _ = queue.mark_running(&entry.id, job.started_ms);
+            });
+        }
+        Err((StatusCode::CONFLICT, _)) => {
+            // another job took the slot; try again on the next change
+        }
+        Err((_, msg)) => {
+            change_queue(state, |queue| {
+                let _ = queue.mark_failed(&entry.id, msg);
+            });
+        }
+    }
+}
+
+/// GET /api/queue: the queue as JSON, entries in run order.
+async fn get_queue(State(state): State<AppState>) -> Json<Queue> {
+    Json(state.queue.borrow().clone())
+}
+
+/// GET /api/queue/events: the queue as Server-Sent Events, now and on every change.
+async fn queue_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<sse::Event, axum::Error>>> {
+    let updates = WatchStream::new(state.queue.subscribe())
+        .map(|queue| sse::Event::default().json_data(queue));
+    Sse::new(updates).keep_alive(KeepAlive::default())
+}
+
+/// POST /api/queue: adds an entry at the end of the queue (201 Created, with the entry). Exactly
+/// one of `video` and `url` is needed; a link needs yt-dlp (503). A name that is a run on disk or
+/// another entry's is refused (409).
+async fn add_to_queue(
+    State(state): State<AppState>,
+    Json(req): Json<AddRequest>,
+) -> Result<(StatusCode, Json<Entry>), Failure> {
+    let unprocessable = |msg: String| (StatusCode::UNPROCESSABLE_ENTITY, msg);
+    let video = match (&req.video, &req.url) {
+        (Some(video), None) => Some(video.clone()),
+        (None, Some(_)) => None,
+        _ => {
+            return Err(unprocessable(
+                "give a video or a link, not both and not neither".to_string(),
+            ));
+        }
+    };
+    // the settings are checked the same way as for a direct run; the video is checked below
+    req.start_request(String::new())
+        .validate_settings(&state.home)
+        .map_err(unprocessable)?;
+    if let Some(video) = &video {
+        req.start_request(video.clone())
+            .validate_video(&state.home)
+            .map_err(unprocessable)?;
+    } else {
+        let url = req.url.as_deref().unwrap_or_default();
+        download::check_url(url).map_err(unprocessable)?;
+        // like begin_download: a command with no program counts as no yt-dlp
+        if state
+            .ytdlp
+            .as_deref()
+            .and_then(|c| c.split_first())
+            .is_none()
+        {
+            let msg = "downloads aren't set up here (LOCALDUB_YTDLP)".to_string();
+            return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
+        }
+    }
+    let taken = |msg: String| (StatusCode::CONFLICT, msg);
+    if runs::read_run(&state.home, &req.name)
+        .await
+        .map_err(server_error)?
+        .is_some()
+    {
+        return Err(taken(format!("'{}' is already a run", req.name)));
+    }
+    // the run on air keeps its name too: queuing it would collide with the running job
+    let on_air = state
+        .job
+        .borrow()
+        .as_ref()
+        .is_some_and(|job| job.state == JobState::Running && job.run == req.name);
+    if on_air {
+        return Err(taken(format!("'{}' is on air", req.name)));
+    }
+    let added = change_queue(&state, |queue| {
+        if queue.has_name(&req.name) {
+            return Err(taken(format!("'{}' is already in the queue", req.name)));
+        }
+        Ok(queue.add(req, job::now_ms()))
+    })?;
+    Ok((StatusCode::CREATED, Json(added)))
+}
+
+/// The body of PUT /api/queue/order: every entry's id, in the new order.
+#[derive(Deserialize)]
+struct OrderRequest {
+    ids: Vec<String>,
+}
+
+/// PUT /api/queue/order: puts the entries in the order the ids give (200 with the queue). Every
+/// entry's id must be there exactly once, else 409.
+async fn reorder_queue(
+    State(state): State<AppState>,
+    Json(req): Json<OrderRequest>,
+) -> Result<Json<Queue>, Failure> {
+    change_queue(&state, |queue| queue.reorder(&req.ids))
+        .map_err(|msg| (StatusCode::CONFLICT, msg))?;
+    Ok(Json(state.queue.borrow().clone()))
+}
+
+/// DELETE /api/queue/{id}: takes an entry out (204 No Content). Its run stays on disk. 404 for no
+/// such entry, 409 while it is running or downloading.
+async fn remove_from_queue(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<StatusCode, Failure> {
+    match change_queue(&state, |queue| queue.remove(&id)) {
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(QueueError::NotFound) => Err((StatusCode::NOT_FOUND, format!("no queue entry {id:?}"))),
+        Err(QueueError::Conflict(msg)) => Err((StatusCode::CONFLICT, msg)),
+    }
+}
+
+/// POST /api/queue/{id}/continue: puts a waiting or failed entry back in the queue, in its place
+/// (200 with the entry). 404 for no such entry, 409 in any other state.
+async fn continue_queue_entry(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Entry>, Failure> {
+    match change_queue(&state, |queue| queue.continue_entry(&id)) {
+        Ok(entry) => Ok(Json(entry)),
+        Err(QueueError::NotFound) => Err((StatusCode::NOT_FOUND, format!("no queue entry {id:?}"))),
+        Err(QueueError::Conflict(msg)) => Err((StatusCode::CONFLICT, msg)),
+    }
 }
 
 /// PUT /api/videos/{file}, the body is the video: stores it in the uploads folder, streamed to
@@ -863,8 +1215,9 @@ async fn job_events(
 }
 
 /// The whole server:
-/// - `/api/...` the JSON API: health, runs (start, continue, review, voice samples, Shorts), channels, languages,
-///   uploads, downloads, the job, the models' and GPUs' status
+/// - `/api/...` the JSON API: health, runs (start, continue, review, voice samples, Shorts), the
+///   queue (list, events, add, order, remove, continue), channels, languages, uploads, downloads,
+///   the job, the models' and GPUs' status
 /// - `/files/<run>/<path>` a run's files, e.g. the dubbed video (ServeDir also answers range
 ///   requests, so the browser can seek in a video, and never serves anything outside runs/)
 /// - `/videos/<file>` the uploaded and downloaded videos, for previews of the original
@@ -884,6 +1237,11 @@ pub fn app(state: AppState) -> Router {
         .route("/runs/{name}/revoice", post(revoice))
         .route("/runs/{name}/lines/{id}", post(fix_line))
         .route("/runs/{name}/waveform", get(get_waveform))
+        .route("/queue", get(get_queue).post(add_to_queue))
+        .route("/queue/events", get(queue_events))
+        .route("/queue/order", put(reorder_queue))
+        .route("/queue/{id}", delete(remove_from_queue))
+        .route("/queue/{id}/continue", post(continue_queue_entry))
         .route("/channels", get(get_channels))
         .route("/languages", get(get_languages))
         .route("/models", get(get_models).put(put_models))
@@ -2058,5 +2416,514 @@ mod tests {
                 .contains("could not start yt-dlp"),
             "{failed}"
         );
+    }
+
+    /// The body for POST /api/queue with a video file named after `story`.
+    fn queue_body(state: &AppState, story: &str) -> Value {
+        start_body(state, story)
+    }
+
+    #[tokio::test]
+    async fn a_queue_entry_is_added_listed_and_taken_out() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+
+        let (status, added) = post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "market"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(added["id"], "q1");
+        assert_eq!(added["name"], "market");
+        assert_eq!(added["state"], "queued");
+
+        let (status, queue) = get_json(app(state.clone()), "/api/queue").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(queue["next_id"], 2);
+        assert_eq!(queue["entries"][0]["id"], "q1");
+
+        let request = Request::delete("/api/queue/q1")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = send(app(state.clone()), request).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, queue) = get_json(app(state.clone()), "/api/queue").await;
+        assert_eq!(queue["entries"], json!([]));
+
+        let request = Request::delete("/api/queue/q9")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = send(app(state), request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_queue_is_kept_in_a_file_and_loaded_again() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "market"),
+        )
+        .await;
+        assert!(home.path().join("queue.json").is_file());
+
+        let again = test_state(home.path());
+        let (status, queue) = get_json(app(again), "/api/queue").await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(queue["next_id"], 2);
+        assert_eq!(queue["entries"][0]["name"], "market");
+    }
+
+    #[tokio::test]
+    async fn a_link_entry_needs_yt_dlp_and_a_plain_link() {
+        let home = tempfile::tempdir().unwrap();
+        let state = with_downloads(test_state(home.path()));
+        let link = |url: &str| json!({"url": url, "channel": "c", "name": "clip"});
+
+        let (status, added) = post_json(
+            app(state.clone()),
+            "/api/queue",
+            link("https://example.com/ok"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(added["url"], "https://example.com/ok");
+        assert_eq!(added["video"], Value::Null);
+
+        let (bad, _) =
+            post_json(app(state.clone()), "/api/queue", link("file:///etc/passwd")).await;
+        assert_eq!(bad, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let no_ytdlp = test_state(home.path());
+        let (off, _) = post_json(
+            app(no_ytdlp),
+            "/api/queue",
+            json!({"url": "https://example.com/ok", "channel": "c", "name": "other"}),
+        )
+        .await;
+        assert_eq!(off, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn an_entry_needs_a_video_or_a_link_but_not_both() {
+        let home = tempfile::tempdir().unwrap();
+        let state = with_downloads(test_state(home.path()));
+        let video = queue_body(&state, "market");
+        let video_path = video["video"].clone();
+
+        let both = json!({"video": video_path, "url": "https://example.com/ok", "channel": "c", "name": "both"});
+        let neither = json!({"channel": "c", "name": "neither"});
+
+        for body in [both, neither] {
+            let (status, _) = post_json(app(state.clone()), "/api/queue", body.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        let (_, queue) = get_json(app(state), "/api/queue").await;
+        assert_eq!(queue["entries"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_name_can_be_queued_only_once() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        make_run(&state, "on-disk", FINISHED, &[]);
+
+        let (first, _) = post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "market"),
+        )
+        .await;
+        let (again, _) = post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "market"),
+        )
+        .await;
+        let (on_disk, _) = post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "on-disk"),
+        )
+        .await;
+
+        assert_eq!(first, StatusCode::CREATED);
+        assert_eq!(again, StatusCode::CONFLICT);
+        assert_eq!(on_disk, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn the_order_needs_every_id_once() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        for story in ["one", "two", "three"] {
+            post_json(app(state.clone()), "/api/queue", queue_body(&state, story)).await;
+        }
+        let put = |ids: Value| {
+            let request = Request::put("/api/queue/order")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"ids": ids}).to_string()))
+                .unwrap();
+            send(app(state.clone()), request)
+        };
+
+        let (bad, _) = put(json!(["q3", "q1"])).await;
+        assert_eq!(bad, StatusCode::CONFLICT);
+        let (ok, queue) = put(json!(["q3", "q1", "q2"])).await;
+        assert_eq!(ok, StatusCode::OK);
+        assert_eq!(
+            queue["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["q3", "q1", "q2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_running_entry_cannot_be_taken_out() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "market"),
+        )
+        .await;
+        state
+            .queue
+            .send_modify(|q| q.mark_running("q1", 100).unwrap());
+
+        let request = Request::delete("/api/queue/q1")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = send(app(state.clone()), request).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (_, queue) = get_json(app(state), "/api/queue").await;
+        assert_eq!(queue["entries"][0]["id"], "q1");
+    }
+
+    #[tokio::test]
+    async fn continue_puts_a_waiting_entry_back_in_line() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "market"),
+        )
+        .await;
+        state.queue.send_modify(|q| {
+            q.entries[0].state = EntryState::Waiting;
+            q.entries[0].waiting_for = Some("review1".into());
+        });
+
+        let (status, entry) =
+            post_json(app(state.clone()), "/api/queue/q1/continue", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entry["state"], "queued");
+        assert_eq!(entry["waiting_for"], Value::Null);
+
+        let (again, _) = post_json(app(state.clone()), "/api/queue/q1/continue", json!({})).await;
+        assert_eq!(again, StatusCode::CONFLICT);
+        let (missing, _) = post_json(app(state), "/api/queue/q9/continue", json!({})).await;
+        assert_eq!(missing, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_direct_run_cannot_take_a_queued_name() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "market"),
+        )
+        .await;
+
+        let (status, _) = post_json(
+            app(state.clone()),
+            "/api/runs",
+            start_body(&state, "market"),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn a_direct_continue_of_a_queued_run_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        let (_, added) = post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "market"),
+        )
+        .await;
+        let id = added["id"].as_str().unwrap().to_string();
+        make_run(&state, "market", BEFORE_REVIEW1, &[]);
+
+        let request = Request::post("/api/runs/market/continue")
+            .body(Body::empty())
+            .unwrap();
+        let response = app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(
+            text.contains(&format!("POST /api/queue/{id}/continue")),
+            "the message names the entry's id: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_run_on_air_cannot_be_queued() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        state.job.send_replace(Some(Job::new("market")));
+
+        let (status, _) = post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "market"),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (_, queue) = get_json(app(state), "/api/queue").await;
+        assert_eq!(queue["entries"].as_array().unwrap().len(), 0);
+    }
+
+    /// Asks for the queue until no entry is queued, downloading or running (the fakes need
+    /// milliseconds).
+    async fn queue_when_settled(state: &AppState) -> Value {
+        for _ in 0..250 {
+            let (_, queue) = get_json(app(state.clone()), "/api/queue").await;
+            let busy = queue["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|e| {
+                    matches!(
+                        e["state"].as_str(),
+                        Some("queued" | "downloading" | "running")
+                    )
+                })
+            });
+            if !busy {
+                return queue;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the queue was still busy after 5 s");
+    }
+
+    /// Records every change of the queue while a test runs the queue.
+    fn watch_queue(state: &AppState) -> Arc<std::sync::Mutex<Vec<Queue>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut changes = state.queue.subscribe();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                log.lock()
+                    .unwrap()
+                    .push(changes.borrow_and_update().clone());
+                if changes.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_run_that_needs_a_review_steps_aside_and_the_next_one_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        for story in ["review-run", "done-run"] {
+            post_json(app(state.clone()), "/api/queue", queue_body(&state, story)).await;
+        }
+        let seen = watch_queue(&state);
+        tokio::spawn(run_queue(state.clone()));
+
+        let queue = queue_when_settled(&state).await;
+
+        assert_eq!(queue["entries"][0]["state"], "waiting");
+        assert_eq!(queue["entries"][0]["waiting_for"], "review1");
+        assert_eq!(queue["entries"][1]["state"], "done");
+        let snapshots = seen.lock().unwrap().clone();
+        assert!(
+            snapshots.iter().any(|q| {
+                q.entries[0].state == EntryState::Waiting
+                    && q.entries[1].state == EntryState::Queued
+            }),
+            "done-run waited until review-run had stepped aside"
+        );
+    }
+
+    #[tokio::test]
+    async fn continuing_a_waiting_entry_runs_it_again() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        post_json(
+            app(state.clone()),
+            "/api/queue",
+            queue_body(&state, "review-run"),
+        )
+        .await;
+        tokio::spawn(run_queue(state.clone()));
+        queue_when_settled(&state).await;
+        let (_, first) = get_json(app(state.clone()), "/api/job").await;
+        let first_started = first["started_ms"].as_u64().unwrap();
+
+        let (status, entry) =
+            post_json(app(state.clone()), "/api/queue/q1/continue", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(entry["state"], "queued");
+
+        let queue = queue_when_settled(&state).await;
+        assert_eq!(queue["entries"][0]["state"], "waiting");
+        let (_, second) = get_json(app(state.clone()), "/api/job").await;
+        assert!(
+            second["started_ms"].as_u64().unwrap() > first_started,
+            "the queue ran the entry again: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_next_entry_waits_while_one_is_on_air() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        for story in ["slow-run", "done-run"] {
+            post_json(app(state.clone()), "/api/queue", queue_body(&state, story)).await;
+        }
+        tokio::spawn(run_queue(state.clone()));
+
+        let mut on_air = false;
+        for _ in 0..250 {
+            let (_, queue) = get_json(app(state.clone()), "/api/queue").await;
+            if queue["entries"][0]["state"] == "running" {
+                assert_eq!(
+                    queue["entries"][1]["state"], "queued",
+                    "done-run waits while slow-run is on air"
+                );
+                on_air = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(on_air, "slow-run never started");
+
+        let queue = queue_when_settled(&state).await;
+        assert_eq!(queue["entries"][0]["state"], "done");
+        assert_eq!(queue["entries"][1]["state"], "done");
+    }
+
+    #[tokio::test]
+    async fn a_running_entry_is_picked_up_again_after_a_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        // a video whose file name picks another story: the entry ends done only if the queue
+        // continued the run by its name (`run done-run`), not with a new run of this video
+        let body = start_body(&state, "failing-run");
+        let video = body["video"].as_str().unwrap().to_string();
+        let run_dir = home.path().join("runs").join("done-run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            run_dir.join("state.json"),
+            json!({"source": video, "channel": "c", "created": "2026-01-01T00:00:00",
+                   "done": ["prep"]})
+            .to_string(),
+        )
+        .unwrap();
+        let queue = json!({"next_id": 2, "entries": [{
+            "id": "q1", "name": "done-run", "channel": "c", "video": video, "url": null,
+            "no_review": false, "shorts": 0, "shorts_only": false, "source": null,
+            "target": null, "speaker": null, "state": "running", "waiting_for": null,
+            "error": null, "added_ms": 1_766_000_000_000u64}]});
+        std::fs::write(home.path().join("queue.json"), queue.to_string()).unwrap();
+
+        let state = test_state(home.path());
+        tokio::spawn(run_queue(state.clone()));
+
+        let queue = queue_when_settled(&state).await;
+        assert_eq!(queue["entries"][0]["state"], "done");
+        let (_, job) = get_json(app(state.clone()), "/api/job").await;
+        assert_eq!(job["run"], "done-run");
+        assert_eq!(job["state"], "done");
+    }
+
+    #[tokio::test]
+    async fn a_finished_dub_missing_its_shorts_gets_them() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        let mut body = start_body(&state, "done-run");
+        body["shorts"] = json!(2);
+        post_json(app(state.clone()), "/api/queue", body).await;
+        make_run(&state, "done-run", FINISHED, &[]);
+
+        tokio::spawn(run_queue(state.clone()));
+
+        let queue = queue_when_settled(&state).await;
+        assert_eq!(queue["entries"][0]["state"], "done", "{queue}");
+    }
+
+    #[tokio::test]
+    async fn a_link_entry_is_downloaded_then_dubbed() {
+        let home = tempfile::tempdir().unwrap();
+        let state = with_downloads(test_state(home.path()));
+        post_json(
+            app(state.clone()),
+            "/api/queue",
+            json!({"url": "https://example.com/ok", "channel": "c", "name": "clip"}),
+        )
+        .await;
+        tokio::spawn(run_queue(state.clone()));
+
+        let queue = queue_when_settled(&state).await;
+
+        assert_eq!(queue["entries"][0]["state"], "done");
+        let video = queue["entries"][0]["video"].as_str().unwrap();
+        assert!(video.ends_with("yt-abc123-A-test-video.mp4"), "{video}");
+        assert!(
+            home.path()
+                .join("videos/yt-abc123-A-test-video.mp4")
+                .is_file()
+        );
+        let (_, download) = get_json(app(state.clone()), "/api/download").await;
+        assert_eq!(download["queue_entry"], "q1");
+        let (_, job) = get_json(app(state.clone()), "/api/job").await;
+        assert_eq!(job["run"], "clip");
+        assert_eq!(job["state"], "done");
+    }
+
+    #[tokio::test]
+    async fn a_failed_entry_lets_the_next_one_run() {
+        let home = tempfile::tempdir().unwrap();
+        let state = test_state(home.path());
+        for story in ["failing-run", "done-run"] {
+            post_json(app(state.clone()), "/api/queue", queue_body(&state, story)).await;
+        }
+        tokio::spawn(run_queue(state.clone()));
+
+        let queue = queue_when_settled(&state).await;
+
+        assert_eq!(queue["entries"][0]["state"], "failed");
+        assert!(
+            queue["entries"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("no audio track"),
+            "{queue}"
+        );
+        assert_eq!(queue["entries"][1]["state"], "done", "{queue}");
+        let (_, job) = get_json(app(state.clone()), "/api/job").await;
+        assert_eq!(job["state"], "done", "{job}");
     }
 }
